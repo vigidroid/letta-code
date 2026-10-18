@@ -360,6 +360,18 @@ if (existsSync(bundledSkillsSrc)) {
   console.log("📂 Copied bundled skills to skills/");
 }
 
+// Copy the Jieba worker into the published package's scripts/ directory.
+const transcriptSearchWorkerSrc = join(
+  __dirname,
+  "src/backend/local/transcript-search-jieba.py",
+);
+const transcriptSearchWorkerDst = join(
+  __dirname,
+  "scripts/transcript-search-jieba.py",
+);
+cpSync(transcriptSearchWorkerSrc, transcriptSearchWorkerDst);
+console.log("📂 Copied transcript search worker to scripts/");
+
 // Generate type declarations for wire types export
 console.log("📝 Generating type declarations...");
 await Bun.$`bunx tsc -p tsconfig.types.json`;
