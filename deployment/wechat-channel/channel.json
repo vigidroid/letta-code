@@ -1,0 +1,48 @@
+{
+  "id": "wechat",
+  "displayName": "WeChat",
+  "entry": "./plugin.mjs",
+  "runtimePackages": [],
+  "runtimeModules": [],
+  "configSchema": {
+    "version": 1,
+    "fields": [
+      {
+        "type": "text",
+        "key": "app_id",
+        "label": "WeChat AppID",
+        "required": true
+      },
+      {
+        "type": "secret",
+        "key": "bot_token",
+        "label": "WeChat AppSecret",
+        "required": true
+      },
+      {
+        "type": "secret",
+        "key": "auth",
+        "label": "WeChat verification token",
+        "required": true
+      },
+      {
+        "type": "text",
+        "key": "listen_host",
+        "label": "Listen host",
+        "placeholder": "127.0.0.1"
+      },
+      {
+        "type": "text",
+        "key": "listen_port",
+        "label": "Listen port",
+        "placeholder": "8787"
+      },
+      {
+        "type": "text",
+        "key": "callback_path",
+        "label": "Callback path",
+        "placeholder": "/wechat/callback"
+      }
+    ]
+  }
+}
