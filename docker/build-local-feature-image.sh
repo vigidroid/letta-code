@@ -4,10 +4,10 @@ set -eu
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 repo_root="$(CDPATH= cd -- "${script_dir}/.." && pwd)"
 
-node_image="${LETTA_NODE_IMAGE:-public.ecr.aws/docker/library/node:22.19-bookworm-slim@sha256:cff78eb5aa1cf27dc2b6aeea9d31366415a43e9a9ea0ddec00d780b2b66fad0f}"
+node_image="${LETTA_NODE_IMAGE:-mirror.gcr.io/library/node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d}"
 bun_builder_image="${LETTA_BUN_BUILDER_IMAGE:-oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4}"
 python_builder_image="${LETTA_PYTHON_BUILDER_IMAGE:-public.ecr.aws/docker/library/python:3.11-slim-bookworm@sha256:0a310eeecf4e1f5a0743f9a6520c90c88d089c903ca5fd283f501e3a805f5f89}"
-base_version="${LETTA_BASE_VERSION:-0.34.14}"
+base_version="${LETTA_BASE_VERSION:-0.34.61}"
 requested_commit="${LETTA_SOURCE_COMMIT:?Set LETTA_SOURCE_COMMIT to the verified source commit}"
 source_commit="$(git -C "$repo_root" rev-parse --verify "${requested_commit}^{commit}")"
 short_commit="$(printf '%s' "$source_commit" | cut -c1-8)"

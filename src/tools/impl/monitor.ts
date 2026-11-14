@@ -1,6 +1,8 @@
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import stripAnsi from "strip-ansi";
 import { type RawData, WebSocket } from "ws";
+import { experimentManager } from "@/experiments/manager";
+import { isManagedCloudRuntime } from "@/managed-cloud-runtime";
 import {
   getCurrentWorkingDirectory,
   getRuntimeActingUserAttribution,
@@ -29,12 +31,19 @@ import {
   createMonitorEventStream,
   MONITOR_EVENT_BUFFER_CHARS,
 } from "./monitor-event-stream.js";
+import { buildMonitorResult } from "./monitor-result";
+import { startScriptMonitor } from "./monitor-script.js";
+import { persistMonitorState, withMonitorState } from "./monitor-state";
+import { getMonitorMaxTimeoutMs } from "./monitor-timeout";
+import {
+  startCloudUrlMonitor,
+  type UrlMonitorMatch,
+} from "./monitor-url-cloud";
 import {
   assertBackgroundProcessCapacity,
   type BackgroundProcess,
   backgroundProcesses,
   createBackgroundOutputFile,
-  getNextMonitorId,
   notifyBackgroundProcessStateChanged,
   scheduleBackgroundProcessCleanup,
   scrubCompletedBackgroundOutput,
@@ -47,11 +56,19 @@ import { applyShellSandbox } from "./shell-sandbox.js";
 import { assertSafeWindowsCommand } from "./windows-command-safety.js";
 
 const MIN_TIMEOUT_MS = 1000;
-const MAX_TIMEOUT_MS = 3_600_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
 export const MONITOR_OUTPUT_FILE_BYTES = 1024 * 1024;
 const WEBSOCKET_MAX_PAYLOAD_BYTES = MONITOR_EVENT_BUFFER_CHARS * 2;
 const WEBSOCKET_PROTOCOL_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+export function getMonitorTimeoutEvent(
+  timeoutMs: number,
+  tool = "Monitor",
+): string {
+  return isManagedCloudRuntime() && timeoutMs === getMonitorMaxTimeoutMs()
+    ? `${tool} stopped at the ${timeoutMs / 3_600_000}-hour Cloud sandbox limit. If you still need to watch, simply re-arm it by calling ${tool} again. For much longer waits, schedule a Wake or cron, which does not keep the sandbox running between turns.`
+    : "[Monitor timed out — re-arm if needed.]";
+}
 
 interface MonitorWebSocketSource {
   url: string;
@@ -64,9 +81,19 @@ interface MonitorArgs {
   persistent?: boolean;
   command?: string;
   ws?: MonitorWebSocketSource;
+  script?: string;
+  args?: unknown;
+  url?: string;
+  interval_seconds?: number;
+  headers?: Record<string, string>;
+  select?: string;
+  match?: UrlMonitorMatch;
+  stop_on_match?: boolean;
+  toolCallId?: string;
   backup_after_seconds?: number;
   backup_prompt?: string;
   secretEnv?: Record<string, string>;
+  variableEnv?: Record<string, string>;
   parentScope?: { agentId: string; conversationId: string };
   signal?: AbortSignal;
 }
@@ -75,34 +102,13 @@ type NormalizedMonitorArgs = MonitorArgs & {
   timeout_ms: number;
   persistent: boolean;
 };
+type MonitorSourceArgs = NormalizedMonitorArgs & { taskId: string };
 
 interface MonitorResult {
   content: Array<{ type: "text"; text: string }>;
   taskId: string;
   timeoutMs: number;
   persistent: boolean;
-}
-
-function buildMonitorResult(
-  taskId: string,
-  timeoutMs: number,
-  persistent: boolean,
-  outputFile: string,
-): MonitorResult {
-  const lifetime = persistent
-    ? "persistent — runs until TaskStop or session end"
-    : `timeout ${timeoutMs}ms`;
-  return {
-    content: [
-      {
-        type: "text",
-        text: `Monitor started (task ${taskId}, ${lifetime}). You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.\nOutput file: ${outputFile}`,
-      },
-    ],
-    taskId,
-    timeoutMs,
-    persistent,
-  };
 }
 
 function validUtf8Prefix(buffer: Buffer, maxBytes: number): Buffer {
@@ -229,10 +235,10 @@ function normalizeMonitorArgs(args: MonitorArgs): NormalizedMonitorArgs {
     typeof normalized.timeout_ms !== "number" ||
     !Number.isFinite(normalized.timeout_ms) ||
     normalized.timeout_ms < MIN_TIMEOUT_MS ||
-    (!normalized.persistent && normalized.timeout_ms > MAX_TIMEOUT_MS)
+    (!normalized.persistent && normalized.timeout_ms > getMonitorMaxTimeoutMs())
   ) {
     throw new Error(
-      `Monitor timeout_ms must be between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS}`,
+      `Monitor timeout_ms must be between ${MIN_TIMEOUT_MS} and ${getMonitorMaxTimeoutMs()}`,
     );
   }
   if (typeof normalized.persistent !== "boolean") {
@@ -252,8 +258,17 @@ function normalizeMonitorArgs(args: MonitorArgs): NormalizedMonitorArgs {
     throw new Error("Monitor command must be a string");
   }
 
-  // Some tool calls include both source fields with an empty value for the
-  // unused one.
+  if (
+    normalized.script !== undefined &&
+    typeof normalized.script !== "string"
+  ) {
+    throw new Error("Monitor script must be a string");
+  }
+
+  // Some tool calls include every source field with an empty value for the
+  // unused ones.
+  const hasScript =
+    typeof normalized.script === "string" && normalized.script.trim() !== "";
   const hasCommand =
     typeof normalized.command === "string" && normalized.command.length > 0;
   const hasWebSocket =
@@ -263,8 +278,12 @@ function normalizeMonitorArgs(args: MonitorArgs): NormalizedMonitorArgs {
       normalized.ws !== null &&
       normalized.ws.url === ""
     );
-  if (Number(hasCommand) + Number(hasWebSocket) !== 1) {
-    throw new Error("Monitor requires exactly one of command or ws");
+  if (Number(hasCommand) + Number(hasWebSocket) + Number(hasScript) !== 1) {
+    throw new Error("Monitor requires exactly one of command, ws, or script");
+  }
+  if (!hasScript) {
+    delete normalized.script;
+    delete normalized.args;
   }
   if (!hasCommand) {
     delete normalized.command;
@@ -285,6 +304,10 @@ function normalizeMonitorArgs(args: MonitorArgs): NormalizedMonitorArgs {
       throw new Error("Monitor ws must be an object");
     }
     validateWebSocketSource(normalized.ws);
+  }
+  if (isManagedCloudRuntime() && normalized.persistent) {
+    normalized.persistent = false;
+    normalized.timeout_ms = getMonitorMaxTimeoutMs();
   }
   return normalized;
 }
@@ -404,28 +427,30 @@ export function markMonitorFinished(
 ): void {
   processState.status = status;
   processState.exitCode = exitCode;
+  persistMonitorState(processState);
   void cancelMonitorBackup(taskId);
   scrubCompletedBackgroundOutput(processState);
   notifyBackgroundProcessStateChanged(processState.runtimeScope);
   scheduleBackgroundProcessCleanup(taskId);
 }
 
-function startCommandMonitor(args: NormalizedMonitorArgs): MonitorResult {
+function startCommandMonitor(args: MonitorSourceArgs): MonitorResult {
   assertBackgroundProcessCapacity();
   const command = args.command as string;
   const cwd = getCurrentWorkingDirectory();
-  const env = args.secretEnv
-    ? { ...getShellEnv(), ...args.secretEnv }
-    : getShellEnv();
+  const env = { ...getShellEnv(), ...args.variableEnv, ...args.secretEnv };
   assertSafeWindowsCommand(command, { cwd, env });
   const commandToRun = withStrictShellPrelude(command, env);
-  const launcher = getBackgroundLauncher(commandToRun, env, args.secretEnv);
+  const launcher = getBackgroundLauncher(commandToRun, env, {
+    ...args.variableEnv,
+    ...args.secretEnv,
+  });
   if (!launcher[0]) {
     throw new Error("No shell available");
   }
   noteExpectedWorktreeForLauncher(launcher, cwd);
   const sandboxed = applyShellSandbox(launcher, cwd, env);
-  const taskId = getNextMonitorId();
+  const taskId = args.taskId;
   const outputFile = createBackgroundOutputFile(taskId);
   const output = new MonitorOutputWriter(outputFile);
   const scope = resolveNotificationScope(args.parentScope);
@@ -515,6 +540,7 @@ function startCommandMonitor(args: NormalizedMonitorArgs): MonitorResult {
   });
 
   processState = {
+    completion: runningProcess.completion,
     process: {
       kill(signal) {
         events.cancel();
@@ -574,7 +600,7 @@ function startCommandMonitor(args: NormalizedMonitorArgs): MonitorResult {
         output.append(`\n[timeout after ${args.timeout_ms}ms]\n`);
         queueMonitorEvent({
           taskId,
-          event: "[Monitor timed out — re-arm if needed.]",
+          event: getMonitorTimeoutEvent(args.timeout_ms),
           scope,
           actingUserId,
           secrets,
@@ -610,10 +636,10 @@ function startCommandMonitor(args: NormalizedMonitorArgs): MonitorResult {
   );
 }
 
-function startWebSocketMonitor(args: NormalizedMonitorArgs): MonitorResult {
+function startWebSocketMonitor(args: MonitorSourceArgs): MonitorResult {
   assertBackgroundProcessCapacity();
   const source = args.ws as MonitorWebSocketSource;
-  const taskId = getNextMonitorId();
+  const taskId = args.taskId;
   const outputFile = createBackgroundOutputFile(taskId);
   const output = new MonitorOutputWriter(outputFile);
   const scope = resolveNotificationScope(args.parentScope);
@@ -780,7 +806,7 @@ function startWebSocketMonitor(args: NormalizedMonitorArgs): MonitorResult {
       if (processState.status !== "running") return;
       queueMonitorEvent({
         taskId,
-        event: "[Monitor timed out — re-arm if needed.]",
+        event: getMonitorTimeoutEvent(args.timeout_ms),
         scope,
         actingUserId,
         secrets,
@@ -801,6 +827,34 @@ function startWebSocketMonitor(args: NormalizedMonitorArgs): MonitorResult {
   );
 }
 
+async function startScriptSource(
+  args: MonitorSourceArgs,
+): Promise<MonitorResult> {
+  const { taskId, outputFile } = await startScriptMonitor(
+    {
+      description: args.description,
+      script: args.script as string,
+      taskId: args.taskId,
+      args: args.args,
+      timeout_ms: args.timeout_ms,
+      persistent: args.persistent,
+      parentScope: args.parentScope,
+    },
+    {
+      createOutput: (path) => new MonitorOutputWriter(path),
+      queueEvent: queueMonitorEvent,
+      markFinished: markMonitorFinished,
+      timeoutEvent: getMonitorTimeoutEvent,
+    },
+  );
+  return buildMonitorResult(
+    taskId,
+    args.persistent ? 0 : args.timeout_ms,
+    args.persistent,
+    outputFile,
+  );
+}
+
 function backupScopeFor(taskId: string) {
   const processState = backgroundProcesses.get(taskId);
   const runtimeScope = processState?.runtimeScope;
@@ -811,12 +865,61 @@ function backupScopeFor(taskId: string) {
 export async function monitor(args: MonitorArgs): Promise<MonitorResult> {
   // Hooks may have yielded since approval execution checked cancellation.
   args.signal?.throwIfAborted();
+  // A url monitor runs in Letta Cloud; nothing is started or retained here.
+  const cloud = experimentManager.isEnabled("cloud_monitors");
+  const forbidden = cloud
+    ? [
+        "command",
+        "ws",
+        "script",
+        "args",
+        "persistent",
+        "backup_after_seconds",
+        "backup_prompt",
+      ]
+    : [
+        "url",
+        "interval_seconds",
+        "headers",
+        "select",
+        "match",
+        "stop_on_match",
+      ];
+  for (const key of forbidden) {
+    if (args[key as keyof MonitorArgs] !== undefined) {
+      throw new Error(
+        `Monitor ${key} is not supported in ${cloud ? "Cloud" : "local"} mode`,
+      );
+    }
+  }
+  if (cloud) {
+    return startCloudUrlMonitor(args);
+  }
   const normalized = normalizeMonitorArgs(args);
   installMonitorProcessExitCleanup();
-  const result =
-    normalized.command !== undefined
-      ? startCommandMonitor(normalized)
-      : startWebSocketMonitor(normalized);
+  const result = await withMonitorState(
+    {
+      ...normalized,
+      kind:
+        normalized.script !== undefined
+          ? "script"
+          : normalized.command !== undefined
+            ? "command"
+            : "websocket",
+      command:
+        normalized.command ??
+        normalized.script ??
+        (normalized.ws ? webSocketDisplayUrl(normalized.ws.url) : ""),
+    },
+    (taskId) => {
+      const sourceArgs = { ...normalized, taskId };
+      return normalized.script !== undefined
+        ? startScriptSource(sourceArgs)
+        : normalized.command !== undefined
+          ? startCommandMonitor(sourceArgs)
+          : startWebSocketMonitor(sourceArgs);
+    },
+  );
   if (normalized.backup_after_seconds === undefined) return result;
   const note = await armMonitorBackup({
     taskId: result.taskId,
@@ -847,6 +950,15 @@ export function stopMonitorsForProcessExit(): void {
       // Process exit is already underway.
     }
   }
+}
+
+export async function shutdownMonitors(): Promise<void> {
+  stopMonitorsForProcessExit();
+  await Promise.all(
+    [...backgroundProcesses.values()]
+      .filter((process) => process.kind === "monitor")
+      .map(persistMonitorState),
+  );
 }
 
 let monitorProcessExitCleanupInstalled = false;

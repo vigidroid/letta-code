@@ -44,7 +44,7 @@ def serve(
                 "error": f"{type(error).__name__}: {error}",
             }
         output_stream.write(
-            json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
+            json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
         )
         output_stream.flush()
         accumulated_cpu_seconds += max(0.0, process_time() - started_at)

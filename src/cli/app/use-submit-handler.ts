@@ -99,6 +99,7 @@ import {
   buildReflectionSelectorPrompt,
   readReflectionAutoSelection,
 } from "@/cli/helpers/reflection-transcript";
+import { renameConvo } from "@/cli/helpers/rename-conversation-target";
 import type { ApprovalRequest } from "@/cli/helpers/stream";
 import {
   estimateSystemTokens,
@@ -117,11 +118,7 @@ import type {
   ModConversationCloseReason,
 } from "@/cli/mods/types";
 import type { LocalModAdapter } from "@/cli/mods/use-local-mod-adapter";
-import {
-  DEFAULT_SUMMARIZATION_MODEL,
-  SYSTEM_REMINDER_CLOSE,
-  SYSTEM_REMINDER_OPEN,
-} from "@/constants";
+import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from "@/constants";
 import { experimentManager } from "@/experiments/manager";
 import {
   runPreCompactHooks,
@@ -136,7 +133,6 @@ import {
 } from "@/reminders/engine";
 import { runPostTurnMemorySync } from "@/reminders/memory-git-sync";
 import {
-  enqueueMemoryGitSyncReminder,
   markPostCompactionContextRemindersPending,
   markSecretsInfoReminderPending,
   type SharedReminderState,
@@ -2121,7 +2117,8 @@ export function useSubmitHandler(ctx: SubmitHandlerContext) {
                     mode: modeArg,
                     model:
                       agentStateRef.current?.compaction_settings?.model?.trim() ||
-                      DEFAULT_SUMMARIZATION_MODEL,
+                      agentStateRef.current?.model ||
+                      undefined,
                   },
                 }
               : undefined;
@@ -2295,7 +2292,6 @@ export function useSubmitHandler(ctx: SubmitHandlerContext) {
             setCommandRunning(true);
 
             try {
-              const backend = getBackend();
               if (shouldAutoGenerate) {
                 const conversationTitle = await generateConversationTitle();
                 if (!conversationTitle) {
@@ -2304,9 +2300,7 @@ export function useSubmitHandler(ctx: SubmitHandlerContext) {
                   );
                   return { submitted: true };
                 }
-                await backend.updateConversation(conversationId, {
-                  summary: conversationTitle,
-                });
+                await renameConvo(conversationIdRef.current, conversationTitle);
                 setConversationSummary(conversationTitle);
                 setConversationAutoTitleEligibility(false);
                 cmd.finish(
@@ -2314,9 +2308,7 @@ export function useSubmitHandler(ctx: SubmitHandlerContext) {
                   true,
                 );
               } else {
-                await backend.updateConversation(conversationId, {
-                  summary: newValue,
-                });
+                await renameConvo(conversationIdRef.current, newValue);
                 setConversationSummary(newValue);
                 setConversationAutoTitleEligibility(false);
                 cmd.finish(`Conversation renamed to "${newValue}"`, true);
@@ -3747,11 +3739,6 @@ ${SYSTEM_REMINDER_CLOSE}
         conversationId,
         agentId,
         isEnabled: isActiveMemfsEnabled,
-        enqueueReminder: (text) => {
-          enqueueMemoryGitSyncReminder(sharedReminderStateRef.current, {
-            text,
-          });
-        },
       });
 
       // Clean up placeholders after submission

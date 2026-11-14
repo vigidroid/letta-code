@@ -1,3 +1,4 @@
+import type { ClientRequest, IncomingMessage } from "node:http";
 import { isAppServerInfoResponseMessage } from "./types/app-server-info";
 
 export type { AppServerInfoResponseMessage } from "./types/app-server-info";
@@ -7,6 +8,8 @@ import type {
   AbortMessageCommand,
   AbortMessageResponseMessage,
   AppServerInfoResponseMessage,
+  AppServerProtocolCommand,
+  AppServerProtocolMessage,
   ConversationListCommand,
   ConversationListResponseMessage,
   ExternalToolCallRequestMessage,
@@ -17,15 +20,20 @@ import type {
   LaunchSubagentResponse,
   MonitorStopCommand,
   MonitorStopResponse,
+  ReadSubagentEventsCommand,
+  ReadSubagentEventsResponse,
   ResumeQueueCommand,
   ResumeQueueResponseMessage,
   RuntimeExternalToolsUpdateCommand,
   RuntimeExternalToolsUpdateResponseMessage,
   RuntimeStartCommand,
   RuntimeStartResponseMessage,
+  SubagentMessageCommand,
+  SubagentMessageResponse,
+  SubagentStopCommand,
+  SubagentStopResponse,
   SyncCommand,
   SyncResponseMessage,
-  WsProtocolCommand,
   WsProtocolMessage,
 } from "./types/app-server-protocol";
 
@@ -41,7 +49,9 @@ export type AppServerRawResponse = Record<string, unknown> & {
   request_id?: string;
 };
 
-export type AppServerSendCommand = WsProtocolCommand | AppServerRawCommand;
+export type AppServerSendCommand =
+  | AppServerProtocolCommand
+  | AppServerRawCommand;
 
 /** Receives every parsed protocol frame from the app-server WebSocket. */
 export type AppServerMessageHandler = (
@@ -97,13 +107,15 @@ export interface AppServerClientOptions {
   requestTimeoutMs?: number;
 }
 
-export interface AppServerRequestOptions<TMessage extends WsProtocolMessage> {
+export interface AppServerRequestOptions<
+  TMessage extends AppServerProtocolMessage,
+> {
   timeoutMs?: number;
-  predicate?: (message: WsProtocolMessage) => message is TMessage;
+  predicate?: (message: AppServerProtocolMessage) => message is TMessage;
 }
 
 export type AppServerRequestCommand = Extract<
-  WsProtocolCommand,
+  AppServerProtocolCommand,
   { request_id?: string }
 >;
 
@@ -123,9 +135,9 @@ export interface AppServerRawRequestOptions<
 }
 
 type PendingRequest = {
-  resolve: (message: WsProtocolMessage) => void;
+  resolve: (message: AppServerProtocolMessage) => void;
   reject: (error: Error) => void;
-  predicate?: (message: WsProtocolMessage) => boolean;
+  predicate?: (message: AppServerProtocolMessage) => boolean;
   timeout: ReturnType<typeof setTimeout>;
 };
 
@@ -202,29 +214,132 @@ function onceSocketEvent(
   return detach;
 }
 
-function waitForSocketOpen(socket: AppServerSocketLike): Promise<void> {
+/**
+ * Resolves once the socket opens. Rejects on an error, an HTTP upgrade
+ * failure, a close before opening, or after `timeoutMs`, so a connection that
+ * never completes cannot hang the caller.
+ */
+function waitForSocketOpen(
+  socket: AppServerSocketLike,
+  timeoutMs: number,
+): Promise<void> {
   if (socket.readyState === WEBSOCKET_OPEN_STATE) {
     return Promise.resolve();
   }
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const resolve = () => {
+      if (settled) return;
+      settled = true;
+      resolvePromise();
+    };
+    const reject = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(error);
+    };
     let detachOpen = () => {};
     let detachError = () => {};
+    let detachClose = () => {};
+    let detachResponse = () => {};
+    let detachBody = () => {};
+    let upgradeRejected = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            cleanup();
+            reject(
+              new Error(
+                `App-server WebSocket failed to open: timed out after ${timeoutMs}ms`,
+              ),
+            );
+          }, timeoutMs)
+        : undefined;
     const cleanup = () => {
+      clearTimeout(timer);
       detachOpen();
       detachError();
+      detachClose();
+      detachResponse();
+      detachBody();
     };
     detachOpen = onceSocketEvent(socket, "open", () => {
       cleanup();
       resolve();
     });
+    if (socket.on) {
+      const onResponse = (_request: unknown, response?: IncomingMessage) => {
+        if (!response) return;
+        upgradeRejected = true;
+        const request = _request as ClientRequest;
+        let body = Buffer.alloc(0);
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          detachBody();
+          const detail = body.toString("utf8").trim();
+          reject(
+            new Error(
+              `App-server WebSocket failed to open: HTTP ${response.statusCode}${detail ? `: ${detail}` : ""}`,
+            ),
+          );
+          detachOpen();
+          detachResponse();
+          // Aborting can emit a socket error before the request closes.
+          request.once("close", cleanup);
+          request.abort();
+        };
+        const onData = (chunk: Buffer | string) => {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          body = Buffer.concat([body, bytes.subarray(0, 2048 - body.length)]);
+          if (body.length >= 2048) finish();
+        };
+        const timeout = setTimeout(finish, 1000);
+        detachBody = () => {
+          finished = true;
+          clearTimeout(timeout);
+          response.off("data", onData);
+          response.off("end", finish);
+          response.off("error", finish);
+          response.off("close", finish);
+        };
+        response.on("data", onData);
+        response.on("end", finish);
+        response.on("error", finish);
+        response.on("close", finish);
+      };
+      socket.on("unexpected-response", onResponse);
+      detachResponse = () => socket.off?.("unexpected-response", onResponse);
+    }
     detachError = onceSocketEvent(socket, "error", (event) => {
       cleanup();
       reject(
-        new Error(`App-server WebSocket failed to open: ${String(event)}`),
+        new Error(
+          `App-server WebSocket failed to open: ${socketErrorDetail(event)}`,
+        ),
+      );
+    });
+    detachClose = onceSocketEvent(socket, "close", () => {
+      // An HTTP upgrade failure reports its status from the response handler.
+      if (upgradeRejected) return;
+      cleanup();
+      reject(
+        new Error("App-server WebSocket failed to open: closed before opening"),
       );
     });
   });
+}
+
+function socketErrorDetail(event: unknown): string {
+  if (event instanceof Error) return event.message;
+  if (event && typeof event === "object") {
+    const error = Reflect.get(event, "error");
+    if (error instanceof Error) return error.message;
+    const message = Reflect.get(event, "message");
+    if (typeof message === "string" && message) return message;
+  }
+  return String(event);
 }
 
 function rawEventData(event: unknown): unknown {
@@ -251,8 +366,8 @@ function messageDataToString(data: unknown): string {
   return String(raw);
 }
 
-function parseProtocolMessage(event: unknown): WsProtocolMessage {
-  return JSON.parse(messageDataToString(event)) as WsProtocolMessage;
+function parseProtocolMessage(event: unknown): AppServerProtocolMessage {
+  return JSON.parse(messageDataToString(event)) as AppServerProtocolMessage;
 }
 
 function appServerSocketOptions(
@@ -297,6 +412,9 @@ export class AppServerClient {
       resolveAppServerUrl(options.url),
       socketOptions,
     );
+    // EventEmitter sockets can emit again after handshake listeners detach,
+    // including while close() aborts a failed connection. Keep this for life.
+    this.socket.on?.("error", () => {});
     this.control = this.socket;
     this.stream = this.socket;
 
@@ -309,8 +427,13 @@ export class AppServerClient {
   }
 
   async connect(): Promise<this> {
-    await waitForSocketOpen(this.socket);
-    return this;
+    try {
+      await waitForSocketOpen(this.socket, this.requestTimeoutMs);
+      return this;
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   close(): void {
@@ -340,7 +463,7 @@ export class AppServerClient {
     return `${prefix}-${this.nextRequestNumber}`;
   }
 
-  send(command: WsProtocolCommand): void {
+  send(command: AppServerProtocolCommand): void {
     this.writeCommand(command);
   }
 
@@ -391,21 +514,21 @@ export class AppServerClient {
     });
   }
 
-  request<TMessage extends WsProtocolMessage = WsProtocolMessage>(
+  request<TMessage extends AppServerProtocolMessage = AppServerProtocolMessage>(
     command: AppServerRequestCommandWithId,
     options?: AppServerRequestOptions<TMessage>,
   ): Promise<TMessage>;
 
   request<
     TType extends AppServerRequestCommand["type"],
-    TMessage extends WsProtocolMessage = WsProtocolMessage,
+    TMessage extends AppServerProtocolMessage = AppServerProtocolMessage,
   >(
     type: TType,
     body?: AppServerRequestBody,
     options?: AppServerRequestOptions<TMessage>,
   ): Promise<TMessage>;
 
-  request<TMessage extends WsProtocolMessage = WsProtocolMessage>(
+  request<TMessage extends AppServerProtocolMessage = AppServerProtocolMessage>(
     commandOrType:
       | AppServerRequestCommandWithId
       | AppServerRequestCommand["type"],
@@ -515,6 +638,76 @@ export class AppServerClient {
         ...options,
         predicate: (message): message is LaunchSubagentResponse =>
           message.type === "launch_subagent_response",
+      },
+    );
+  }
+
+  sendSubagentMessage(
+    command: Omit<SubagentMessageCommand, "type" | "request_id"> & {
+      request_id?: string;
+    },
+    options: Omit<
+      AppServerRequestOptions<SubagentMessageResponse>,
+      "predicate"
+    > = {},
+  ): Promise<SubagentMessageResponse> {
+    return this.request(
+      {
+        ...command,
+        type: "subagent_message",
+        request_id:
+          command.request_id ?? this.nextRequestId("subagent-message"),
+      },
+      {
+        ...options,
+        predicate: (message): message is SubagentMessageResponse =>
+          message.type === "subagent_message_response",
+      },
+    );
+  }
+
+  readSubagentEvents(
+    command: Omit<ReadSubagentEventsCommand, "type" | "request_id"> & {
+      request_id?: string;
+    },
+    options: Omit<
+      AppServerRequestOptions<ReadSubagentEventsResponse>,
+      "predicate"
+    > = {},
+  ): Promise<ReadSubagentEventsResponse> {
+    const requestId =
+      command.request_id ?? this.nextRequestId("read-subagent-events");
+    return this.request(
+      { ...command, type: "read_subagent_events", request_id: requestId },
+      {
+        ...options,
+        predicate: (message): message is ReadSubagentEventsResponse =>
+          message.type === "read_subagent_events_response" &&
+          message.request_id === requestId,
+      },
+    );
+  }
+
+  stopSubagent(
+    command: Omit<SubagentStopCommand, "type" | "request_id"> & {
+      request_id?: string;
+    },
+    options: Omit<
+      AppServerRequestOptions<SubagentStopResponse>,
+      "predicate"
+    > = {},
+  ): Promise<SubagentStopResponse> {
+    return this.request(
+      {
+        ...command,
+        type: "subagent_stop",
+        request_id: command.request_id ?? this.nextRequestId("subagent-stop"),
+      },
+      {
+        ...options,
+        predicate: (message): message is SubagentStopResponse =>
+          message.type === "subagent_stop_response" &&
+          message.agent_id === command.agent_id,
       },
     );
   }
@@ -726,7 +919,7 @@ export class AppServerClient {
     const message = parseProtocolMessage(event);
 
     for (const handler of this.messageHandlers) {
-      handler(message, channel);
+      handler(message as WsProtocolMessage, channel);
     }
 
     const requestId =

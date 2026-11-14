@@ -17,13 +17,18 @@
       "minimum": 1,
       "description": "Maximum subagents running at once (default 16). Further agent() calls queue."
     },
+    "maxCostUsd": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Cost budget in US dollars. Reaching it stops the run: new agent()/decide() calls reject and running subagents are interrupted once any model request already in flight returns, so the reported spend includes it. A subagent step that reports no cost estimate also stops the run. Omit for no budget."
+    },
     "model": {
       "type": "string",
       "description": "Default model handle or alias for subagents (see `letta model list`). Omit to inherit the invoking conversation's model; per-call opts.model overrides this."
     },
     "wait": {
       "type": "boolean",
-      "description": "Run in the foreground and return the script's value in this tool result instead of launching a background task. Use for short scripts, such as chaining or filtering tool calls."
+      "description": "Run in the foreground and return the script's value in this tool result instead of launching a background task. For scripts that only call tools, use CodeMode instead."
     },
     "allowedTools": {
       "type": "array",

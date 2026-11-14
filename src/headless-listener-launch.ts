@@ -11,19 +11,21 @@ import {
   dequeueConversationMessage,
   type EnqueueReceipt,
   enqueueConversationMessage,
+  getEnqueueAgentId,
   getLatestConversationSuperRun,
   listEnqueuedRunMessages,
 } from "@/backend/api/conversation-enqueue";
-import { getApiRequestConfig } from "@/backend/api/request";
+import { ApiRequestError, getApiRequestConfig } from "@/backend/api/request";
 import type { RuntimeExecutionSettings } from "@/runtime-execution-settings";
+import { stopLocalSubagent } from "@/tools/impl/subagent-stop-bridge";
 import type {
-  AgentRuntimeScope,
   ConversationRuntimeScope,
   LoopState,
   MessageDelta,
   RuntimeStartCommand,
   TurnFinishedMessage,
 } from "@/types/protocol_v2";
+import type { SubagentStopCommand } from "@/types/subagent-protocol";
 import {
   type ListenerLaunchResult,
   resolveEnvironmentMaxWaitMs,
@@ -46,7 +48,7 @@ export function listenerControlUrl(
 
 async function createListenerClient(
   connectionId: string,
-  scope: AgentRuntimeScope,
+  scope: ConversationRuntimeScope,
 ): Promise<AppServerClient> {
   const auth = await getApiRequestConfig();
   return createAppServerClient({
@@ -60,7 +62,8 @@ async function createListenerClient(
 /** Cancel only this input: a queued child must not interrupt the turn ahead of it. */
 export async function cancelListenerInput(params: {
   client: AppServerClient;
-  scope: AgentRuntimeScope;
+  scope: ConversationRuntimeScope;
+  parentAgentId?: string;
   clientMessageId: string;
   dequeue?: typeof dequeueConversationMessage;
   readState: () => {
@@ -68,9 +71,12 @@ export async function cancelListenerInput(params: {
     cancelled: boolean;
   };
 }): Promise<boolean> {
+  const agentId = params.scope.agent_id ?? params.parentAgentId;
+  if (!agentId)
+    throw new Error("Listener cancellation requires an agent or parent agent.");
   const removed = await (params.dequeue ?? dequeueConversationMessage)(
     {
-      agentId: params.scope.agent_id,
+      agentId,
       conversationId: params.scope.conversation_id,
       clientMessageId: params.clientMessageId,
       actingUserId: params.scope.acting_user_id,
@@ -101,7 +107,7 @@ export async function cancelAcceptedListenerInput(
 ): Promise<boolean> {
   const removed = await dequeueConversationMessage(
     {
-      agentId: receipt.agent_id,
+      agentId: getEnqueueAgentId(receipt),
       conversationId: receipt.conversation_id,
       clientMessageId: receipt.client_message_id,
       actingUserId: receipt.acting_user_id,
@@ -130,6 +136,7 @@ export async function cancelAcceptedListenerInput(
     return await cancelListenerInput({
       client,
       scope,
+      parentAgentId: receipt.parent_agent_id,
       clientMessageId: receipt.client_message_id,
       dequeue: async () => removed,
       readState: () => ({ loop, cancelled: false }),
@@ -140,11 +147,70 @@ export async function cancelAcceptedListenerInput(
   }
 }
 
+/** Stop the owning harness, rather than only the CLI waiting for its receipt. */
+export async function stopAcceptedListenerConversation(
+  receipt: EnqueueReceipt,
+): Promise<void> {
+  if (!receipt.connection_id) throw new Error("The owning listener is unknown");
+  const scope = {
+    agent_id: receipt.agent_id,
+    conversation_id: receipt.conversation_id,
+    acting_user_id: receipt.acting_user_id ?? undefined,
+  };
+  try {
+    await dequeueConversationMessage(
+      {
+        agentId: getEnqueueAgentId(receipt),
+        conversationId: receipt.conversation_id,
+        clientMessageId: receipt.client_message_id,
+        actingUserId: receipt.acting_user_id,
+      },
+      AbortSignal.timeout(10_000),
+    );
+  } catch (error) {
+    // An accepted turn can already have left the queue; still stop its owner.
+    if (!(error instanceof ApiRequestError && error.status === 404))
+      throw error;
+  }
+  const command: SubagentStopCommand = {
+    type: "subagent_stop",
+    request_id: randomUUID(),
+    runtime: { ...scope, agent_id: getEnqueueAgentId(receipt) },
+    agent_id: getEnqueueAgentId(receipt),
+    conversation: scope,
+    client_message_id: receipt.client_message_id,
+  };
+  const requireStopped = (response: {
+    success: boolean;
+    stopped: boolean;
+    error?: string;
+    cleanup_confirmed?: boolean;
+  }) => {
+    if (!response.success || !response.stopped || !response.cleanup_confirmed)
+      throw new Error(
+        response.error ?? "The listener did not confirm the stop",
+      );
+  };
+  const local = stopLocalSubagent(receipt.connection_id, command);
+  if (local) {
+    requireStopped(await local);
+    return;
+  }
+  const client = await createListenerClient(receipt.connection_id, scope);
+  try {
+    await client.connect();
+    requireStopped(await client.stopSubagent(command));
+  } finally {
+    client.close();
+  }
+}
+
 /** The CLI remains the caller; the existing listener owns model and tool execution. */
 export async function launchListenerConversation(
   params: {
     connectionId: string;
-    scope: AgentRuntimeScope;
+    scope: ConversationRuntimeScope;
+    parentAgentId?: string;
     content: MessageCreate["content"];
     /** Initial assignment identity, not a control-command request_id. */
     clientMessageId?: string;
@@ -172,6 +238,9 @@ export async function launchListenerConversation(
     waitDeadline?: AbortSignal;
   } = {},
 ): Promise<ListenerLaunchResult> {
+  const agentId = params.scope.agent_id ?? params.parentAgentId;
+  if (!agentId)
+    throw new Error("Listener delivery requires an agent or parent agent.");
   const client =
     deps.client ??
     (await createListenerClient(params.connectionId, params.scope));
@@ -214,7 +283,7 @@ export async function launchListenerConversation(
         if (ids.includes(clientMessageId)) runIds.add(runId);
       }
     } else if (message.type === "update_queue") {
-      cancelled ||= message.removed.some(
+      cancelled ||= (message.removed ?? []).some(
         (entry) =>
           entry.client_message_id === clientMessageId &&
           entry.disposition === "cancelled",
@@ -284,7 +353,7 @@ export async function launchListenerConversation(
     if (interrupted) throw new Error("Launch cancelled before input was sent");
     const accepted = await (deps.enqueue ?? enqueueConversationMessage)(
       {
-        agentId: params.scope.agent_id,
+        agentId,
         conversationId: params.scope.conversation_id,
         clientMessageId,
         content: params.content,
@@ -298,7 +367,14 @@ export async function launchListenerConversation(
     if (params.noWait)
       return {
         status: "queued",
-        receipt: { ...accepted, connection_id: params.connectionId },
+        receipt: {
+          ...accepted,
+          connection_id: params.connectionId,
+          agent_id: params.scope.agent_id,
+          ...(params.scope.agent_id === null
+            ? { parent_agent_id: agentId }
+            : {}),
+        },
       };
     while (true) {
       if (disconnected)
@@ -313,6 +389,7 @@ export async function launchListenerConversation(
           await cancelListenerInput({
             client,
             scope: params.scope,
+            parentAgentId: params.parentAgentId,
             clientMessageId,
             dequeue: deps.dequeue,
             readState: () => ({ loop, cancelled }),

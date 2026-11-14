@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type {
   Message,
@@ -6,9 +6,13 @@ import type {
 } from "@letta-ai/letta-client/resources/agents/messages";
 import { createAppServerClient } from "@/app-server-client";
 import type { EnqueueReceipt } from "@/backend/api/conversation-enqueue";
+import * as enqueueApi from "@/backend/api/conversation-enqueue";
+import { ApiRequestError } from "@/backend/api/request";
 import type { RuntimeExecutionSettings } from "@/runtime-execution-settings";
+import { registerLocalSubagentStop } from "@/tools/impl/subagent-stop-bridge";
 import type {
   AgentRuntimeScope,
+  ConversationRuntimeScope,
   LoopState,
   WsProtocolCommand,
 } from "@/types/protocol_v2";
@@ -16,6 +20,7 @@ import {
   cancelListenerInput,
   launchListenerConversation,
   listenerControlUrl,
+  stopAcceptedListenerConversation,
 } from "./headless-listener-launch";
 import { buildHeadlessSenderReminder } from "./headless-message-sender";
 
@@ -24,6 +29,7 @@ const scope: AgentRuntimeScope = {
   conversation_id: "conv-child",
   acting_user_id: "user-parent",
 };
+const scopes = [scope, { ...scope, agent_id: null }];
 const settings: RuntimeExecutionSettings = {
   parent_agent_id: "agent-parent",
   allowed_tools: ["Read"],
@@ -31,7 +37,10 @@ const settings: RuntimeExecutionSettings = {
   disable_memory_guard: false,
   max_turns: 10,
 };
-function transport(supportsSettings = true) {
+function transport(
+  supportsSettings = true,
+  runtimeScope: ConversationRuntimeScope = scope,
+) {
   const commands: WsProtocolCommand[] = [];
   let socket!: Socket;
   class Socket extends EventEmitter {
@@ -52,7 +61,7 @@ function transport(supportsSettings = true) {
           type: "runtime_start_response",
           request_id: command.request_id,
           success: true,
-          runtime: scope,
+          runtime: runtimeScope,
           agent: null,
           conversation: null,
           created: { agent: false, conversation: false },
@@ -64,14 +73,14 @@ function transport(supportsSettings = true) {
         emit({
           type: "sync_response",
           request_id: command.request_id,
-          runtime: scope,
+          runtime: runtimeScope,
           success: true,
         });
       if (command.type === "abort_message")
         emit({
           type: "abort_message_response",
           request_id: command.request_id,
-          runtime: scope,
+          runtime: runtimeScope,
           success: true,
           aborted: true,
         });
@@ -111,6 +120,47 @@ const backend = {
   retrieveRun: async (id: string) =>
     ({ id, status: "completed", stop_reason: "end_turn" }) as Run,
 };
+
+test("listener resume keeps conversation identity separate from its parent", async () => {
+  const conversationScope = { ...scope, agent_id: null };
+  const wire = transport(true, conversationScope);
+  const result = await launchListenerConversation(
+    {
+      connectionId: "conn-target",
+      scope: conversationScope,
+      parentAgentId: "agent-parent",
+      content: "Continue the previous turn.",
+      backend,
+      settings,
+      mode: "standard",
+      noWait: true,
+    },
+    {
+      client: wire.client,
+      enqueue: async (input) => {
+        expect(wire.commands[0]).toMatchObject({
+          type: "runtime_start",
+          conversation_id: scope.conversation_id,
+        });
+        expect(wire.commands[0]).not.toHaveProperty("agent_id");
+        expect(input.agentId).toBe("agent-parent");
+        return {
+          ...receipt(input.clientMessageId),
+          agent_id: input.agentId ?? null,
+        };
+      },
+    },
+  );
+  expect(result).toMatchObject({
+    status: "queued",
+    receipt: {
+      agent_id: null,
+      parent_agent_id: "agent-parent",
+      conversation_id: scope.conversation_id,
+      connection_id: "conn-target",
+    },
+  });
+});
 
 test.each([
   { content: "hello" },
@@ -157,6 +207,11 @@ test.each([
           type: "update_loop_status",
           runtime: scope,
           loop_status: loop(input.clientMessageId),
+        });
+        wire.emit({
+          type: "update_queue",
+          runtime: scope,
+          queue: [],
         });
         wire.emit({
           type: "stream_delta",
@@ -273,17 +328,18 @@ test("queued CLI cancellation uses the existing dequeue API, never aborts the tu
   ).toBe(false);
 });
 
-test("active cancellation targets only a run mapped to the requested input", async () => {
-  const wire = transport();
-  const dequeue = async () => ({
-    client_message_id: "own",
-    status: "too_late" as const,
-  });
+test.each(scopes)("cancels only the requested input: %j", async (scope) => {
+  const wire = transport(true, scope);
+  const dequeue = async (input: { agentId: string }) => {
+    expect(input.agentId).toBe(scope.agent_id ?? "agent-parent");
+    return { client_message_id: "own", status: "too_late" as const };
+  };
   try {
     expect(
       await cancelListenerInput({
         client: wire.client,
         scope,
+        parentAgentId: "agent-parent",
         clientMessageId: "own",
         dequeue,
         readState: () => ({ loop: loop("someone-else"), cancelled: false }),
@@ -296,6 +352,7 @@ test("active cancellation targets only a run mapped to the requested input", asy
       await cancelListenerInput({
         client: wire.client,
         scope,
+        parentAgentId: "agent-parent",
         clientMessageId: "own",
         dequeue,
         readState: () => ({ loop: loop("own"), cancelled: false }),
@@ -656,4 +713,50 @@ test("subagent identity does not make an ordinary CLI launch return early", asyn
     },
   );
   expect(result).toMatchObject({ status: "completed", text: "Done" });
+});
+
+test("an accepted turn missing from the queue still reaches its owning listener stop", async () => {
+  const dequeue = spyOn(
+    enqueueApi,
+    "dequeueConversationMessage",
+  ).mockRejectedValue(new ApiRequestError("Queue message not found", 404, ""));
+  const stopped = mock(
+    async (
+      command: import("@/types/subagent-protocol").SubagentStopCommand,
+    ) => ({
+      type: "subagent_stop_response" as const,
+      request_id: command.request_id,
+      runtime: command.runtime,
+      agent_id: command.agent_id,
+      success: true,
+      stopped: true,
+      cleanup_confirmed: true,
+    }),
+  );
+  const unregister = registerLocalSubagentStop("conn-stop-test", stopped);
+  try {
+    const accepted = {
+      ...receipt("accepted-message"),
+      connection_id: "conn-stop-test",
+    };
+    await stopAcceptedListenerConversation(accepted);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(stopped.mock.calls[0]?.[0]).toMatchObject({
+      type: "subagent_stop",
+      client_message_id: "accepted-message",
+      conversation: { agent_id: "agent-child", conversation_id: "conv-child" },
+    });
+    for (const status of [403, 500]) {
+      dequeue.mockRejectedValue(
+        new ApiRequestError("Queue request failed", status, ""),
+      );
+      await expect(stopAcceptedListenerConversation(accepted)).rejects.toThrow(
+        "Queue request failed",
+      );
+    }
+    expect(stopped).toHaveBeenCalledTimes(1);
+  } finally {
+    unregister();
+    dequeue.mockRestore();
+  }
 });

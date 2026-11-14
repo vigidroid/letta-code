@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { ACTING_USER_ID_ENV } from "@/agent/acting-user";
+import { getConversationId } from "@/agent/context";
+import { buildParentMemoryNote } from "@/agent/parent-memory-note";
 import type { SubagentConfig, SubagentResult } from "@/agent/subagents";
 import { getCurrentSubagentDepth } from "@/agent/subagents/subagent-depth";
 import {
   spawnManagedWorkloadProcess,
   spawnSubagentProcess,
 } from "@/agent/subagents/subagent-process";
-import { getMcpScopeAgentId } from "@/mcp-scope";
+import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from "@/constants";
+import { getMcpScopeAgentId, type ParentAgentLookup } from "@/mcp-scope";
 import {
   buildMcpServersReminderText,
   listMcpServersForAgent,
@@ -19,11 +22,18 @@ import {
   getRuntimeActingUserAttribution,
   getRuntimeContext,
 } from "@/runtime-context";
+import {
+  captureSecretRedactions,
+  scrubSecretsDeep,
+  scrubSecretsFromString,
+} from "@/tools/secret-substitution";
 import type { SubagentStartupErrorCode } from "@/types/subagent-protocol";
+import { withNativeCliPath } from "@/utils/native-cli-env";
 import { SUBAGENT_DEPTH_ENV } from "@/utils/subagent-depth-env";
 import { runClaudeTurn } from "./claude-stream-session";
 import { CODEX_NOT_SIGNED_IN_ERROR, runCodexTurn } from "./codex-app-server";
-import type { ExternalToolCallListener } from "./external-tool-call";
+import { runCursorTurn } from "./cursor-session";
+import type { ExternalWorkerListeners } from "./external-tool-call";
 import {
   captureNativeSession,
   type NativeSessionCaptureReservation,
@@ -37,6 +47,7 @@ export const EXTERNAL_CODING_AGENT_TYPES = [
   "claude-code",
   "codex",
   "opencode",
+  "cursor",
 ] as const;
 export type ExternalCodingAgentType =
   (typeof EXTERNAL_CODING_AGENT_TYPES)[number];
@@ -51,20 +62,20 @@ export interface ExternalCodingAgentMcpEntry {
   toolCount: number | null;
 }
 
-export interface ExternalCodingAgentRunOptions {
+/** Live progress: tool calls, their results, text, and reasoning. */
+export interface ExternalCodingAgentRunOptions extends ExternalWorkerListeners {
   type: ExternalCodingAgentType;
   prompt: string;
   model?: string;
   parentAgentId: string;
   parentConversationId?: string;
+  taskId?: string;
   actingUserId?: string | null;
   resumeSessionId?: string;
   cwd?: string;
   mcpReminder?: string;
   signal?: AbortSignal;
   onStarted?: (agentId: string) => void;
-  /** Live progress: called once per tool call the worker makes. */
-  onToolCall?: ExternalToolCallListener;
 }
 
 export interface ExternalCodingAgentCommand {
@@ -73,8 +84,11 @@ export interface ExternalCodingAgentCommand {
   stdin?: string;
 }
 
+/** `fork` marks a worker launched with the parent's transcript, which, like a
+ * Letta fork, keeps it off the ambient default computer. */
 export function createExternalCodingAgentConfig(
   type: ExternalCodingAgentType,
+  fork = false,
 ): SubagentConfig {
   return {
     name: type,
@@ -83,7 +97,7 @@ export function createExternalCodingAgentConfig(
     allowedTools: "all",
     recommendedModel: "inherit",
     skills: [],
-    fork: false,
+    fork,
     launchProfile: "default",
   };
 }
@@ -111,6 +125,7 @@ export interface ExternalCodingAgentDependencies {
     signal?: AbortSignal,
   ) => Promise<ExternalCodingAgentProcessResult>;
   env?: NodeJS.ProcessEnv;
+  resolveSecretEnv?: (parentAgentId: string) => Promise<Record<string, string>>;
 }
 
 export function isExternalCodingAgentType(
@@ -123,6 +138,7 @@ const EXTERNAL_AGENT_ID_PREFIXES: Record<ExternalCodingAgentType, string> = {
   "claude-code": "claude_",
   codex: "codex_",
   opencode: "opencode_",
+  cursor: "cursor_",
 };
 const NATIVE_SESSION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -130,25 +146,33 @@ const NATIVE_SESSION_ID_PATTERN =
 export function formatExternalCodingAgentId(
   type: ExternalCodingAgentType,
   sessionId: string,
+  computer?: string,
 ): string {
-  return `${EXTERNAL_AGENT_ID_PREFIXES[type]}${sessionId}`;
+  const id = `${EXTERNAL_AGENT_ID_PREFIXES[type]}${sessionId}`;
+  return computer ? `${id}@${computer}` : id;
 }
 
-export function parseExternalCodingAgentId(
-  agentId: string | undefined,
-): { type: ExternalCodingAgentType; sessionId: string } | null {
+export function parseExternalCodingAgentId(agentId: string | undefined): {
+  type: ExternalCodingAgentType;
+  sessionId: string;
+  computer?: string;
+} | null {
   if (!agentId) return null;
+  const separator = agentId.lastIndexOf("@");
+  const nativeId = separator === -1 ? agentId : agentId.slice(0, separator);
+  const computer = separator === -1 ? undefined : agentId.slice(separator + 1);
+  if (computer !== undefined && !computer.trim()) return null;
   for (const type of EXTERNAL_CODING_AGENT_TYPES) {
     const prefix = EXTERNAL_AGENT_ID_PREFIXES[type];
-    if (agentId.startsWith(prefix)) {
-      const sessionId = agentId.slice(prefix.length);
+    if (nativeId.startsWith(prefix)) {
+      const sessionId = nativeId.slice(prefix.length);
       if (
         (type === "opencode"
           ? /^ses_[a-zA-Z0-9]+$/
           : NATIVE_SESSION_ID_PATTERN
         ).test(sessionId)
       ) {
-        return { type, sessionId };
+        return { type, sessionId, ...(computer ? { computer } : {}) };
       }
     }
   }
@@ -344,7 +368,8 @@ export function classifyExternalCodingAgentStartupError(
     return "not_installed";
   if (
     error.startsWith(CLAUDE_NOT_SIGNED_IN_PREFIX) ||
-    error.startsWith(CODEX_NOT_SIGNED_IN_ERROR)
+    error.startsWith(CODEX_NOT_SIGNED_IN_ERROR) ||
+    error.startsWith("Cursor is not signed in:")
   )
     return "not_signed_in";
   return undefined;
@@ -424,20 +449,88 @@ export function parseExternalCodingAgentOutput(
   };
 }
 
-export async function runExternalCodingAgent(
-  options: ExternalCodingAgentRunOptions,
-  deps: ExternalCodingAgentDependencies = {},
-): Promise<SubagentResult> {
-  const startedAt = Date.now();
-  const env: NodeJS.ProcessEnv = {
+/**
+ * Vault secrets an external coding agent receives at launch. Claude Code and
+ * Codex run their own shells, so the harness's per-command `$NAME`
+ * substitution never reaches them; export the vault of the agent the parent
+ * inherits MCP from (same parent linkage and trust boundary), with the
+ * parent's own secrets winning. Unresolvable linkage falls back to the
+ * parent's own vault only.
+ */
+export async function resolveExternalCodingAgentSecretEnv(
+  parentAgentId: string,
+  lookupParent?: ParentAgentLookup,
+): Promise<Record<string, string>> {
+  const { ensureSecretsLoaded, loadSecrets } = await import(
+    "@/utils/secrets-store"
+  );
+  let inherited: Record<string, string> = {};
+  try {
+    const scopeAgentId = await getMcpScopeAgentId(
+      parentAgentId,
+      undefined,
+      lookupParent,
+    );
+    if (scopeAgentId !== parentAgentId) {
+      await ensureSecretsLoaded(scopeAgentId);
+      inherited = loadSecrets(scopeAgentId);
+    }
+  } catch {
+    // Never widen access on unresolvable parent linkage.
+  }
+  try {
+    await ensureSecretsLoaded(parentAgentId);
+  } catch {
+    // Vault unavailable; the worker still runs without secrets.
+  }
+  return { ...inherited, ...loadSecrets(parentAgentId) };
+}
+
+export interface ExternalWorkerLaunchEnv {
+  env: NodeJS.ProcessEnv;
+  /** Vault values exported into `env`; scrub them from returned reports. */
+  secretEnv: Record<string, string>;
+  /** Parent memory note plus the MCP reminder, for the worker's prompt. */
+  mcpReminder?: string;
+}
+
+/**
+ * The environment and prompt note a worker process starts with. Launch and
+ * resume both build them here so a resumed worker matches a fresh one.
+ */
+export async function buildExternalWorkerLaunchEnv(
+  options: Pick<
+    ExternalCodingAgentRunOptions,
+    "parentAgentId" | "parentConversationId" | "actingUserId" | "mcpReminder"
+  >,
+  deps: Pick<ExternalCodingAgentDependencies, "env" | "resolveSecretEnv"> = {},
+): Promise<ExternalWorkerLaunchEnv> {
+  const parentMemoryNote = buildParentMemoryNote(options.parentAgentId);
+  // Compose once for both providers, independently of MCP inheritance.
+  const mcpReminder =
+    [
+      parentMemoryNote
+        ? `${SYSTEM_REMINDER_OPEN}\n${parentMemoryNote}\n${SYSTEM_REMINDER_CLOSE}`
+        : undefined,
+      options.mcpReminder,
+    ]
+      .filter(Boolean)
+      .join("\n\n") || undefined;
+  const secretEnv = await (
+    deps.resolveSecretEnv ?? resolveExternalCodingAgentSecretEnv
+  )(options.parentAgentId);
+  const env = withNativeCliPath({
     ...(deps.env ?? process.env),
+    ...secretEnv,
     AGENT_ID: options.parentAgentId,
     LETTA_AGENT_ID: options.parentAgentId,
     LETTA_PARENT_AGENT_ID: options.parentAgentId,
+    LETTA_PARENT_CONVERSATION_ID:
+      options.parentConversationId ?? getConversationId() ?? "default",
     LETTA_CODE_AGENT_ROLE: "subagent",
     // A Letta CLI launched from the worker's shell stays inside the depth bound.
     [SUBAGENT_DEPTH_ENV]: String(getCurrentSubagentDepth() + 1),
-  };
+  });
   if (typeof options.actingUserId === "string") {
     env[ACTING_USER_ID_ENV] = options.actingUserId;
   } else if (
@@ -446,6 +539,84 @@ export async function runExternalCodingAgent(
   ) {
     delete env[ACTING_USER_ID_ENV];
   }
+  return { env, secretEnv, mcpReminder };
+}
+
+export interface ExternalWorkerResumeEnvDependencies
+  extends Pick<ExternalCodingAgentDependencies, "env" | "resolveSecretEnv"> {
+  resolveMcpReminder?: (parentAgentId: string) => Promise<string | undefined>;
+}
+
+/**
+ * Prepare a resumed Claude Code or Codex worker the same way as a launch.
+ * The launch's MCP selection is not persisted, so a resume lists the parent's
+ * default MCP inventory; an unreadable inventory drops the list, not the turn.
+ */
+export async function buildExternalWorkerResumeEnv(
+  options: Pick<
+    ExternalCodingAgentRunOptions,
+    "parentAgentId" | "actingUserId"
+  >,
+  deps: ExternalWorkerResumeEnvDependencies = {},
+): Promise<ExternalWorkerLaunchEnv> {
+  const mcpReminder = await (
+    deps.resolveMcpReminder ??
+    ((parentAgentId: string) =>
+      resolveExternalCodingAgentMcpReminder(parentAgentId, undefined))
+  )(options.parentAgentId).catch(() => undefined);
+  return buildExternalWorkerLaunchEnv({ ...options, mcpReminder }, deps);
+}
+
+/** Keep exported vault values out of a report returned to the parent. */
+export function scrubExternalWorkerResult(
+  result: SubagentResult,
+  secretEnv: Record<string, string>,
+): SubagentResult {
+  return {
+    ...result,
+    report: scrubSecretsFromString(result.report, secretEnv),
+    ...(result.error !== undefined && {
+      error: scrubSecretsFromString(result.error, secretEnv),
+    }),
+  };
+}
+
+/**
+ * Wrap progress listeners so values exported from the vault never reach the
+ * task's logs in tool arguments, outputs, or text. Every string field is
+ * scrubbed raw (and in its JSON-escaped form, as in `args`), so a value with
+ * quotes, backslashes, or newlines is caught too.
+ */
+export function scrubWorkerListeners(
+  listeners: ExternalWorkerListeners,
+  secretEnv: Record<string, string>,
+): ExternalWorkerListeners {
+  if (Object.keys(secretEnv).length === 0) return listeners;
+  const redactions = captureSecretRedactions(undefined, secretEnv);
+  const scrub = <T>(value: T) => scrubSecretsDeep(value, redactions);
+  const { onToolCall, onText, onToolResult, onReasoning } = listeners;
+  return {
+    onToolCall: onToolCall && ((call) => onToolCall(scrub(call))),
+    onText: onText && ((text) => onText(scrub(text))),
+    onToolResult: onToolResult && ((result) => onToolResult(scrub(result))),
+    onReasoning: onReasoning && ((text) => onReasoning(scrub(text))),
+  };
+}
+
+export async function runExternalCodingAgent(
+  options: ExternalCodingAgentRunOptions,
+  deps: ExternalCodingAgentDependencies = {},
+): Promise<SubagentResult> {
+  const startedAt = Date.now();
+  const { env, secretEnv, mcpReminder } = await buildExternalWorkerLaunchEnv(
+    options,
+    deps,
+  );
+  options = {
+    ...options,
+    ...scrubWorkerListeners(options, secretEnv),
+    mcpReminder,
+  };
   const cwd = options.cwd ?? getCurrentWorkingDirectory();
   const captureActingUserId =
     options.actingUserId !== undefined
@@ -471,7 +642,12 @@ export async function runExternalCodingAgent(
     );
     return captureReservation;
   };
-  const capture = async (result: SubagentResult): Promise<SubagentResult> => {
+  const capture = async (
+    rawResult: SubagentResult,
+  ): Promise<SubagentResult> => {
+    // The worker had the vault in its environment; keep exported values out
+    // of the report that returns to the parent's context.
+    const result = scrubExternalWorkerResult(rawResult, secretEnv);
     const sessionId = result.runtimeSessionId ?? captureSessionId;
     if (scope && sessionId) {
       try {
@@ -516,6 +692,18 @@ export async function runExternalCodingAgent(
       env,
     );
   }
+  if (options.type === "cursor") {
+    return runCursorTurn(
+      {
+        ...options,
+        cwd,
+        onStarted: (sessionId) =>
+          options.onStarted?.(formatExternalCodingAgentId("cursor", sessionId)),
+      },
+      env,
+      secretEnv,
+    );
+  }
   if (options.type === "codex") {
     try {
       const preflight = await (deps.runPreflight ?? defaultRunPreflight)(
@@ -534,6 +722,15 @@ export async function runExternalCodingAgent(
       return capture(
         await (deps.runCodexTurn ?? runCodexTurn)(
           {
+            traceContext: scope
+              ? {
+                  actingUserId: scope.actingUserId,
+                  secretValues: Object.values(secretEnv),
+                  parent_agent_id: scope.agentId,
+                  parent_conversation_id: scope.conversationId,
+                  task_id: options.taskId ?? randomUUID(),
+                }
+              : undefined,
             prompt: options.prompt,
             parentAgentId: options.parentAgentId,
             cwd,
@@ -542,6 +739,9 @@ export async function runExternalCodingAgent(
             signal: options.signal,
             resumeThreadId: options.resumeSessionId,
             onToolCall: options.onToolCall,
+            onText: options.onText,
+            onToolResult: options.onToolResult,
+            onReasoning: options.onReasoning,
             beforeStart: async (threadId) => {
               if (scope && !captureReservation) {
                 if (!options.resumeSessionId) {
@@ -589,6 +789,15 @@ export async function runExternalCodingAgent(
       return capture(
         await runClaudeTurn(
           {
+            traceContext: scope
+              ? {
+                  actingUserId: scope.actingUserId,
+                  secretValues: Object.values(secretEnv),
+                  parent_agent_id: scope.agentId,
+                  parent_conversation_id: scope.conversationId,
+                  task_id: options.taskId ?? randomUUID(),
+                }
+              : undefined,
             prompt: options.prompt,
             parentAgentId: options.parentAgentId,
             cwd,
@@ -598,6 +807,9 @@ export async function runExternalCodingAgent(
             resumeSessionId: options.resumeSessionId,
             sessionId,
             onToolCall: options.onToolCall,
+            onText: options.onText,
+            onToolResult: options.onToolResult,
+            onReasoning: options.onReasoning,
           },
           { env },
         ),

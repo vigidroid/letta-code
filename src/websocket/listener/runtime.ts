@@ -2,6 +2,7 @@ import { createContextTracker } from "@/cli/helpers/context-tracker";
 import { createSharedReminderState } from "@/reminders/state";
 import type { PendingControlRequest } from "@/types/protocol_v2";
 import { redactWsEventForLogging } from "@/websocket/ws-event-redaction";
+import { hasRunningBackgroundWork } from "./background-process-snapshot";
 import { getWorkingDirectoryScopeKey } from "./cwd";
 import { cancelFailedTeleportCleanup } from "./failed-teleport-cleanup";
 import {
@@ -216,7 +217,11 @@ export function evictConversationRuntimeIfIdle(
     runtime.queueRuntime?.length > 0 ||
     ((runtime.workspaceSandbox !== undefined ||
       runtime.executionSettings !== undefined) &&
-      runtime.listener.connectionIdsByRuntimeKey.has(runtime.key))
+      runtime.listener.connectionIdsByRuntimeKey.has(runtime.key)) ||
+    // A reconnect only re-reports device status for held conversations, so
+    // keep this one until its background work finishes.
+    (runtime.agentId !== null &&
+      hasRunningBackgroundWork(runtime.agentId, runtime.conversationId))
   ) {
     return false;
   }
@@ -300,7 +305,12 @@ export function createConversationRuntime(
     key: runtimeKey,
     agentId: normalizedAgentId,
     conversationId: normalizedConversationId,
-    skillSources: listener.skillSourcesByConversation.get(runtimeKey)?.slice(),
+    skillSources: listener.skillSourcesByConversation
+      .get(runtimeKey)
+      ?.sources.slice(),
+    bundledSkills: listener.skillSourcesByConversation
+      .get(runtimeKey)
+      ?.bundledSkills?.slice(),
     workspaceSandbox: undefined,
     activeConnectionId: null,
     turnLifecycle,
@@ -416,35 +426,6 @@ export function invalidateExternalToolNotifications(
     runtimeKey,
     (notificationEpochs.get(runtimeKey) ?? 0) + 1,
   );
-}
-
-export function beginExternalToolNotificationReset(
-  runtime: ConversationRuntime,
-): () => void {
-  const barriers =
-    runtime.listener.externalToolNotificationBarrierByConversation;
-  const runtimeKey = getConversationRuntimeKey(
-    runtime.agentId,
-    runtime.conversationId,
-  );
-  const previous = barriers.get(runtimeKey);
-  let releaseCurrent!: () => void;
-  const current = new Promise<void>((resolve) => {
-    releaseCurrent = resolve;
-  });
-  const pending = previous ? previous.then(() => current) : current;
-  barriers.set(runtimeKey, pending);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    releaseCurrent();
-    void pending.then(() => {
-      if (barriers.get(runtimeKey) === pending) {
-        barriers.delete(runtimeKey);
-      }
-    });
-  };
 }
 
 export function clearConversationRuntimeState(

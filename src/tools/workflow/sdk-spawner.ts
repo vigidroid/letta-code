@@ -5,10 +5,13 @@
  * concurrent calls with different models never touch a shared agent.
  */
 
+import { loadPreloadedSkills } from "@/agent/preloaded-skills";
 import { getBackend } from "@/backend";
+import { getAvailableModToolsRegistry } from "@/mods/tool-registry";
 import type { RuntimePermissionMode } from "@/runtime-context";
+import { TOOL_DEFINITIONS } from "@/tools/tool-definitions";
 import { getInternalToolName } from "@/tools/tool-name-mapping";
-import { TOOLSET_CATALOG } from "@/tools/toolset-catalog";
+import { priceUsageEvent } from "@/usage/cost";
 import type {
   AgentCallOptions,
   SdkClient,
@@ -28,6 +31,10 @@ export interface SdkSpawnerConfig {
   resolveModel?: (identifier: string) => string | null;
   /** Parent tool pool, or the workflow's explicit allowlist override. */
   allowedTools?: string[];
+  /** Tool names captured from the invoking parent's prepared tool context. */
+  parentToolNames?: string[];
+  /** Parent-only agent mod tools, which agent-free workers cannot load. */
+  agentScopedToolNames?: string[];
   /** Invoking session's permission mode. Omit to use the harness default. */
   permissionMode?: RuntimePermissionMode;
   /** Working directory for subagent sessions. */
@@ -40,6 +47,8 @@ export interface SdkSpawnerConfig {
   supportsAgentFreeResume?: boolean;
   /** Cloud exposes durable Runs; local completion is owned by this spawner. */
   verifyPersistedRuns?: boolean;
+  /** Override STOP_DRAIN_MS (focused tests). */
+  stopDrainMs?: number;
   /** Persisted conversation lookup (injected for focused tests). */
   retrieveConversation?: (id: string) => Promise<WorkerConversation>;
   /** Latest persisted conversation run (injected for focused tests). */
@@ -62,19 +71,7 @@ export interface WorkerRun {
 async function latestWorkerRun(
   conversationId: string,
 ): Promise<WorkerRun | null> {
-  const backend = getBackend();
-  const messages = await backend.listConversationMessages(conversationId, {
-    limit: 100,
-    order: "desc",
-  });
-  const runId = messages
-    .getPaginatedItems()
-    .map((message) => message.run_id)
-    .find(
-      (id): id is string => typeof id === "string" && id.startsWith("run-"),
-    );
-  if (!runId) return null;
-  return backend.retrieveRun(runId);
+  return getBackend().latestConversationRun(conversationId);
 }
 
 async function retrieveWorkerConversation(
@@ -91,6 +88,11 @@ async function retrieveWorkerConversation(
  */
 export const DEFAULT_SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_MAX_SUBAGENT_TOOL_CALLS = 1000;
+/**
+ * After a stop, how long to wait for a model request already in flight to
+ * report its usage and for the interrupted stream to end.
+ */
+export const STOP_DRAIN_MS = 5_000;
 export const MAX_IDENTICAL_TOOL_CALLS = 3;
 
 const SUBAGENT_PREAMBLE = `You are a subagent inside a deterministic workflow. \
@@ -247,11 +249,37 @@ interface DrainedTurn {
   error?: string;
   structuredOutput?: unknown;
   totalTokens?: number;
+  costUsd?: number | null;
 }
 
-/** Token usage observed so far on a query; shared so an early stop keeps it. */
+/** Usage observed so far on a query; shared so an early stop keeps it. */
 interface RunningUsage {
   totalTokens?: number;
+  costUsd?: number;
+  /** A usage record arrived without `api_cost_usd`. */
+  unpriced?: boolean;
+}
+
+/**
+ * Loop states between sending a model request and receiving its usage. A
+ * request in flight bills even if the turn is interrupted, but an interrupted
+ * turn ends without reporting that usage.
+ */
+const PROVIDER_STEP_STATUSES = new Set([
+  "SENDING_API_REQUEST",
+  "WAITING_FOR_API_RESPONSE",
+  "PROCESSING_API_RESPONSE",
+]);
+
+/** Whether a model request is in flight, and who to tell when it ends. */
+interface StepState {
+  inFlight: boolean;
+  onStepEnd?: () => void;
+}
+
+/** Cumulative cost, or null once any step was unpriced. */
+function runningCost(usage: RunningUsage): number | null | undefined {
+  return usage.unpriced ? null : usage.costUsd;
 }
 
 /**
@@ -270,14 +298,34 @@ function usageTokensFromEvent(
     : undefined;
 }
 
+/**
+ * The shared client pricing path adds `api_cost_usd` for local and cloud
+ * usage. A null estimate leaves the run without an enforceable cost.
+ */
+function recordUsageCost(
+  event: Record<string, unknown> | undefined,
+  usage: RunningUsage,
+): boolean {
+  if (!event || event.message_type !== "usage_statistics") return false;
+  const cost = event.api_cost_usd;
+  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+    usage.costUsd = (usage.costUsd ?? 0) + cost;
+  } else {
+    usage.unpriced = true;
+  }
+  return true;
+}
+
 /** Consume the query stream to its result; `stop` is called on a runaway. */
 async function drainTurn(
   query: SdkQuery,
   usage: RunningUsage,
+  step: StepState,
   stop: (reason: string) => void,
   maxToolCalls: number,
-  onUsage?: (totalTokens: number) => void,
+  onUsage?: (totalTokens: number, costUsd?: number | null) => void,
   onStarted?: (conversationId: string) => void,
+  model?: string,
 ): Promise<DrainedTurn> {
   let assistantText = "";
   let resultText: string | undefined;
@@ -294,12 +342,21 @@ async function drainTurn(
       startedNotified = true;
       onStarted?.(id);
     }
+    if (message.type === "loop_status" && typeof message.status === "string") {
+      step.inFlight = PROVIDER_STEP_STATUSES.has(message.status);
+      if (!step.inFlight) step.onStepEnd?.();
+    }
     if (message.type === "assistant") assistantText += message.content ?? "";
     if (message.type === "stream_event") {
+      if (message.event) message.event = priceUsageEvent(message.event, model);
       const tokens = usageTokensFromEvent(message.event);
       if (tokens !== undefined) {
         usage.totalTokens = (usage.totalTokens ?? 0) + tokens;
-        onUsage?.(usage.totalTokens);
+      }
+      if (recordUsageCost(message.event, usage)) {
+        onUsage?.(usage.totalTokens ?? 0, runningCost(usage));
+        step.inFlight = false;
+        step.onStepEnd?.();
       }
     }
     if (message.type === "tool_call") {
@@ -328,6 +385,7 @@ async function drainTurn(
     error,
     structuredOutput,
     totalTokens: usage.totalTokens,
+    costUsd: runningCost(usage),
   };
 }
 
@@ -348,10 +406,38 @@ function buildQueryOptions(
     ...(!options.model ? config.parentModelSettings : {}),
     ...(options.effort ? { reasoning_effort: options.effort } : {}),
   };
-  const allowedTools = options.allowedTools ?? config.allowedTools;
-  const bundledTools = new Set<string>(
-    Object.values(TOOLSET_CATALOG).flatMap((preset) => [...preset.tools]),
+  const explicitAllowedTools = options.allowedTools ?? config.allowedTools;
+  const bundledTools = new Set<string>(Object.keys(TOOL_DEFINITIONS));
+  const globalModTools = new Set(
+    Array.from(getAvailableModToolsRegistry().entries()).flatMap(
+      ([name, tool]) =>
+        tool.owner?.scope === "agent"
+          ? []
+          : [getInternalToolName(name), getInternalToolName(tool.name)],
+    ),
   );
+  const agentScopedTools = new Set(
+    (config.agentScopedToolNames ?? []).map(getInternalToolName),
+  );
+  const isWorkerResolvable = (name: string): boolean => {
+    const internalName = getInternalToolName(name);
+    return bundledTools.has(internalName) || globalModTools.has(internalName);
+  };
+  const unknownTool = explicitAllowedTools?.find(
+    (name) => !isWorkerResolvable(name),
+  );
+  if (unknownTool !== undefined) {
+    if (agentScopedTools.has(getInternalToolName(unknownTool))) {
+      throw new Error(
+        `Workflow worker tool "${unknownTool}" is agent-scoped and is not available to workflow workers.`,
+      );
+    }
+    throw new Error(
+      `Unknown workflow worker tool "${unknownTool}": it is neither a bundled tool nor a global mod tool available to workflow workers.`,
+    );
+  }
+  const allowedTools =
+    explicitAllowedTools ?? config.parentToolNames?.filter(isWorkerResolvable);
   return {
     model,
     ...(options.schema
@@ -437,9 +523,9 @@ export function createSdkSpawner(
       );
     }
     if (persisted && resumeId && config.verifyPersistedRuns !== false) {
-      // SDK App Server turns have Runs, not Super Runs. If the latest
-      // persisted message has no run ID or the run is not terminal, do not
-      // risk sending a second prompt into an active conversation.
+      // SDK App Server turns have Runs, not Super Runs. If there is no
+      // persisted run or the latest run is not terminal, do not risk sending a
+      // second prompt into an active conversation.
       const latest = await (config.latestRun ?? latestWorkerRun)(resumeId);
       if (
         !latest ||
@@ -482,6 +568,24 @@ export function createSdkSpawner(
         error: `Unknown model "${options.model}". Run \`letta model list\` for valid handles.`,
       };
     }
+    // Same <loaded_skills> block --pre-load-skills puts in a subagent's turn,
+    // resolved from the parent's skill sources.
+    const loadedSkills = options.skills?.length
+      ? await loadPreloadedSkills(options.skills, {
+          agentId: config.parentAgentId,
+          ...(config.cwd ? { workingDirectory: config.cwd } : {}),
+        })
+      : "";
+    const missingSkills = (options.skills ?? []).filter(
+      (id) => !loadedSkills.includes(`<${id}>\n`),
+    );
+    if (missingSkills.length) {
+      return {
+        value: null,
+        failed: true,
+        error: `Unknown skill(s): ${missingSkills.join(", ")}.`,
+      };
+    }
     if (signal.aborted) {
       return {
         value: null,
@@ -502,7 +606,7 @@ export function createSdkSpawner(
     let query: SdkQuery;
     try {
       query = client.query({
-        prompt,
+        prompt: loadedSkills ? `${loadedSkills}\n\n${prompt}` : prompt,
         options: {
           ...buildQueryOptions(options, model, config, request.callIndex),
           ...(resumeId ? { conversationId: resumeId } : {}),
@@ -519,24 +623,43 @@ export function createSdkSpawner(
         "SDK resumed an unexpected worker conversation; refusing continuation.",
       );
     }
-    // Stopping early (abort, timeout, runaway) interrupts the turn and
-    // settles the outcome; the stream drain then ends on its own.
+    // Stopping early (abort, timeout, runaway) must still count a model
+    // request already in flight: it bills regardless, but an interrupted turn
+    // ends without reporting its usage. So the interrupt waits for that
+    // step's usage, and the outcome settles when the stream then ends, or
+    // after STOP_DRAIN_MS at the latest.
     let settleStopped!: (turn: DrainedTurn) => void;
     const stopped = new Promise<DrainedTurn>((resolve) => {
       settleStopped = resolve;
     });
     let finished = false;
-    const stop = (reason: string) => {
-      if (finished) return;
-      finished = true;
+    let stopReason: string | undefined;
+    let interrupted = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const step: StepState = { inFlight: false };
+    const interrupt = () => {
+      step.onStepEnd = undefined;
+      if (interrupted) return;
+      interrupted = true;
       void query.interrupt().catch(() => undefined);
-      query.close();
-      settleStopped({
-        finalText: "",
-        success: false,
-        error: reason,
-        totalTokens: usage.totalTokens,
-      });
+    };
+    const stop = (reason: string) => {
+      if (finished || stopReason !== undefined) return;
+      stopReason = reason;
+      if (step.inFlight) step.onStepEnd = interrupt;
+      else interrupt();
+      drainTimer = setTimeout(() => {
+        interrupt();
+        finished = true;
+        query.close();
+        settleStopped({
+          finalText: "",
+          success: false,
+          error: reason,
+          totalTokens: usage.totalTokens,
+          costUsd: runningCost(usage),
+        });
+      }, config.stopDrainMs ?? STOP_DRAIN_MS);
     };
     const abort = () => stop("Workflow subagent interrupted");
     signal.addEventListener("abort", abort, { once: true });
@@ -551,10 +674,11 @@ export function createSdkSpawner(
         drainTurn(
           query,
           usage,
+          step,
           stop,
           options.maxToolCalls ?? DEFAULT_MAX_SUBAGENT_TOOL_CALLS,
-          (totalTokens) => {
-            if (!finished) hooks?.onUsage?.(totalTokens);
+          (totalTokens, costUsd) => {
+            if (!finished) hooks?.onUsage?.(totalTokens, costUsd);
           },
           (id) => {
             if (resumeId && id !== resumeId) {
@@ -567,10 +691,22 @@ export function createSdkSpawner(
               hooks?.onStarted?.(id);
             }
           },
+          model,
         ),
         stopped,
-      ]);
-      if (!finished && query.conversationId) {
+      ]).then((drained): DrainedTurn => {
+        // A stopped turn fails with the stop reason even when the stream
+        // ended normally while draining; its usage is what it consumed.
+        if (stopReason === undefined) return drained;
+        return {
+          finalText: "",
+          success: false,
+          error: stopReason,
+          totalTokens: usage.totalTokens,
+          costUsd: runningCost(usage),
+        };
+      });
+      if (!finished && stopReason === undefined && query.conversationId) {
         locallyCompletedIds.add(query.conversationId);
       }
       if (resumeId && query.conversationId !== resumeId) {
@@ -583,6 +719,7 @@ export function createSdkSpawner(
         ...(turn.totalTokens !== undefined
           ? { totalTokens: turn.totalTokens }
           : {}),
+        ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
         ...(query.conversationId
           ? { conversationId: query.conversationId }
           : {}),
@@ -637,6 +774,7 @@ export function createSdkSpawner(
     } finally {
       finished = true;
       clearTimeout(timeout);
+      clearTimeout(drainTimer);
       signal.removeEventListener("abort", abort);
       query.close();
       if (activeId) activeResumeIds.delete(activeId);

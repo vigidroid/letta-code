@@ -27,6 +27,9 @@ letta.js.map
 image-resize-worker.js
 image-resize-worker.js.map
 /scripts/transcript-search-jieba.py
+image-resize.js
+image-resize.js.map
+cursor-worker.js
 /skills/
 .DS_Store
 

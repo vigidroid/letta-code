@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type WebSocket from "ws";
 import { __testSetBackend } from "@/backend";
-import { FakeHeadlessBackend } from "@/backend/dev/fake-headless-backend";
 import {
   clearExternalTools,
   executeTool,
   prepareToolExecutionContextForModel,
 } from "@/tools/manager";
 import type { ExternalToolCallRequestMessage } from "@/types/protocol_v2";
-import { handleExecuteCommand } from "@/websocket/listener/commands";
 import { openListenerConnection } from "@/websocket/listener/connection";
 import { getOrCreateScopedRuntime } from "@/websocket/listener/conversation-runtime";
 import {
@@ -76,27 +74,6 @@ function createMockRuntime(): {
   return { runtime, sent };
 }
 
-function executeClearCommand(
-  runtime: ReturnType<typeof getOrCreateScopedRuntime>,
-  requestId: string,
-): Promise<void> {
-  if (!runtime.agentId) throw new Error("clear test requires an agent");
-  return handleExecuteCommand(
-    {
-      type: "execute_command",
-      command_id: "clear",
-      request_id: requestId,
-      runtime: {
-        agent_id: runtime.agentId,
-        conversation_id: runtime.conversationId,
-      },
-    },
-    { readyState: 1, send() {} } as unknown as WebSocket,
-    runtime,
-    {},
-  );
-}
-
 describe("listener runtime_start external tool bridge", () => {
   beforeEach(() => {
     clearExternalTools();
@@ -143,118 +120,84 @@ describe("listener runtime_start external tool bridge", () => {
     expect(teardownGuard?.isCurrent()).toBe(false);
   });
 
-  test("holds completions during /clear and releases them if the clear fails", async () => {
-    for (const shouldFail of [false, true]) {
-      const createStarted = Promise.withResolvers<void>();
-      const resumeCreate = Promise.withResolvers<void>();
-      class DeferredClearBackend extends FakeHeadlessBackend {
-        override async createConversation(
-          ...args: Parameters<FakeHeadlessBackend["createConversation"]>
-        ): ReturnType<FakeHeadlessBackend["createConversation"]> {
-          createStarted.resolve();
-          await resumeCreate.promise;
-          if (shouldFail) throw new Error("clear failed");
-          return super.createConversation(...args);
-        }
-      }
-      const backend = new DeferredClearBackend("agent-clear");
-      __testSetBackend(backend);
-      const listener = createRuntime();
-      listener.processServicesStarted = true;
-      listener.processServicesGeneration = 3;
-      const runtime = getOrCreateScopedRuntime(
-        listener,
-        "agent-clear",
-        "default",
-      );
-      const guard = captureExternalToolNotificationGuard(listener, {
-        agent_id: "agent-clear",
-        conversation_id: "default",
-      });
-      expect(guard?.isCurrent()).toBe(true);
-      const clear = executeClearCommand(
-        runtime,
-        `clear-external-tool-${shouldFail ? "failure" : "success"}`,
-      );
-
-      await createStarted.promise;
-      let guardSettled = false;
-      const waitForGuard = guard?.waitUntilCurrent().then((current) => {
-        guardSettled = true;
-        return current;
-      });
-      await Bun.sleep(0);
-      expect(guardSettled).toBe(false);
-      resumeCreate.resolve();
-      await clear;
-      expect(await waitForGuard).toBe(shouldFail);
-      if (!shouldFail) {
-        const replacementGuard = captureExternalToolNotificationGuard(
-          listener,
-          {
-            agent_id: "agent-clear",
-            conversation_id: runtime.conversationId,
-          },
-        );
-        expect(replacementGuard?.isCurrent()).toBe(true);
-        clearConversationRuntimeState(runtime);
-        expect(replacementGuard?.isCurrent()).toBe(false);
-      }
+  test("CodeMode routes nested harness calls to the owning listener controller and runtime", async () => {
+    const { runtime, sent } = createMockRuntime();
+    const otherSent: ExternalToolCallRequestMessage[] = [];
+    addMockConnection(runtime, "client-2", otherSent);
+    installExternalToolBridge(runtime);
+    const scope = { agent_id: "agent-script", conversation_id: "conv-script" };
+    for (const connection of ["client-1", "client-2"]) {
+      registerRuntimeExternalTools(runtime, connection, scope, [
+        {
+          tools: [
+            {
+              name: "fetch_thread",
+              description: "Fetch a thread",
+              parameters: { type: "object" },
+              auto_background: false,
+            },
+          ],
+        },
+      ]);
     }
-  });
-
-  test("waits for the newest overlapping /clear before delivering", async () => {
-    const started = [
-      Promise.withResolvers<void>(),
-      Promise.withResolvers<void>(),
-    ];
-    const resume = [
-      Promise.withResolvers<void>(),
-      Promise.withResolvers<void>(),
-    ];
-    let callIndex = 0;
-    class OverlappingClearBackend extends FakeHeadlessBackend {
-      override async createConversation(
-        ...args: Parameters<FakeHeadlessBackend["createConversation"]>
-      ): ReturnType<FakeHeadlessBackend["createConversation"]> {
-        const index = callIndex++;
-        started[index]?.resolve();
-        await resume[index]?.promise;
-        if (index === 0) throw new Error("first clear failed");
-        return super.createConversation(...args);
-      }
-    }
-    __testSetBackend(new OverlappingClearBackend("agent-overlap"));
-    const listener = createRuntime();
-    listener.processServicesStarted = true;
-    const runtime = getOrCreateScopedRuntime(
-      listener,
-      "agent-overlap",
-      "default",
+    const prepared = await prepareToolExecutionContextForModel(
+      "anthropic/claude-sonnet-4",
+      {
+        clientToolAllowlist: ["CodeMode", "fetch_thread"],
+        permissionModeState: { mode: "unrestricted" },
+        runtimeContext: {
+          connectionId: "client-1",
+          turnStartedAt: 1_700_000_000_000,
+          agentId: scope.agent_id,
+          conversationId: scope.conversation_id,
+        },
+      },
     );
-    const guard = captureExternalToolNotificationGuard(listener, {
-      agent_id: "agent-overlap",
-      conversation_id: "default",
+    const result = await executeTool(
+      "CodeMode",
+      {
+        code: "return await tools.fetch_thread({id: '123'});",
+      },
+      { toolContextId: prepared.contextId, toolCallId: "code-mode-listener" },
+    );
+    expect(result.status).toBe("success");
+    expect(JSON.parse(String(result.toolReturn))).toEqual({
+      result: "lookup:123",
+      output: [],
     });
-
-    const firstClear = executeClearCommand(runtime, "clear-overlap-1");
-    await started[0]?.promise;
-    const secondClear = executeClearCommand(runtime, "clear-overlap-2");
-    await started[1]?.promise;
-    let guardSettled = false;
-    const waitForGuard = guard?.waitUntilCurrent().then((current) => {
-      guardSettled = true;
-      return current;
+    expect(otherSent).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      type: "external_tool_call_request",
+      runtime: scope,
+      turn_started_at: 1_700_000_000_000,
+      tool_name: "fetch_thread",
+      input: { id: "123" },
     });
-
-    resume[0]?.resolve();
-    await firstClear;
-    await Bun.sleep(0);
-    expect(guardSettled).toBe(false);
-
-    resume[1]?.resolve();
-    await secondClear;
-    expect(await waitForGuard).toBe(false);
+    await executeTool(
+      "fetch_thread",
+      { id: "456" },
+      { toolContextId: prepared.contextId, toolCallId: "direct-listener" },
+    );
+    expect(sent[1]?.turn_started_at).toBe(1_700_000_000_000);
+    const unscoped = await prepareToolExecutionContextForModel(
+      "anthropic/claude-sonnet-4",
+      {
+        clientToolAllowlist: ["fetch_thread"],
+        permissionModeState: { mode: "unrestricted" },
+        runtimeContext: {
+          connectionId: "client-1",
+          agentId: scope.agent_id,
+          conversationId: scope.conversation_id,
+        },
+      },
+    );
+    await executeTool(
+      "fetch_thread",
+      { id: "789" },
+      { toolContextId: unscoped.contextId, toolCallId: "unscoped-listener" },
+    );
+    expect(sent[2]).not.toHaveProperty("turn_started_at");
   });
 
   test("agent-free turns can see their runtime-owned SDK tools", async () => {
@@ -413,7 +356,7 @@ describe("listener runtime_start external tool bridge", () => {
     ).toBe(false);
   });
 
-  test("process-owned turns execute unscoped runtime tools through their controller", async () => {
+  test("process-owned turns execute runtime tools through their controller", async () => {
     const runtime = createRuntime();
     const sent: ExternalToolCallRequestMessage[] = [];
     const transport: LocalTransport = {
@@ -511,7 +454,6 @@ describe("listener runtime_start external tool bridge", () => {
       { agent_id: "agent-1", conversation_id: "conv-1" },
       [
         {
-          scope_id: "scope-1",
           tools: [
             {
               name: "RemoteLookup",
@@ -531,7 +473,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["RemoteLookup"],
-        externalToolScopeIds: ["scope-1"],
         runtimeContext: {
           connectionId: "client-1",
           agentId: "agent-1",
@@ -552,14 +493,14 @@ describe("listener runtime_start external tool bridge", () => {
     expect(sent[0]).toMatchObject({
       type: "external_tool_call_request",
       runtime: { agent_id: "agent-1", conversation_id: "conv-1" },
-      scope_id: "scope-1",
       tool_call_id: "call-1",
       tool_name: "RemoteLookup",
       input: { id: "ABC-123" },
     });
+    expect(sent[0]).not.toHaveProperty("scope_id");
   });
 
-  test("keeps same tool name and scope id isolated across runtimes", async () => {
+  test("keeps same tool name isolated across runtimes", async () => {
     const { runtime } = createMockRuntime();
     registerRuntimeExternalTools(
       runtime,
@@ -567,7 +508,6 @@ describe("listener runtime_start external tool bridge", () => {
       { agent_id: "agent-1", conversation_id: "conv-a" },
       [
         {
-          scope_id: "search",
           tools: [
             {
               name: "lookup_ticket",
@@ -584,7 +524,6 @@ describe("listener runtime_start external tool bridge", () => {
       { agent_id: "agent-1", conversation_id: "conv-b" },
       [
         {
-          scope_id: "search",
           tools: [
             {
               name: "lookup_ticket",
@@ -600,7 +539,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["lookup_ticket"],
-        externalToolScopeIds: ["search"],
         runtimeContext: {
           connectionId: "client-1",
           agentId: "agent-1",
@@ -612,7 +550,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["lookup_ticket"],
-        externalToolScopeIds: ["search"],
         runtimeContext: {
           connectionId: "client-1",
           agentId: "agent-1",
@@ -739,7 +676,6 @@ describe("listener runtime_start external tool bridge", () => {
     const registerForConnection = (connectionId: string, description: string) =>
       registerRuntimeExternalTools(runtime, connectionId, runtimeScope, [
         {
-          scope_id: "search",
           tools: [
             {
               name: "lookup_ticket",
@@ -756,7 +692,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["lookup_ticket"],
-        externalToolScopeIds: ["search"],
         runtimeContext: {
           connectionId: "client-a",
           agentId: "agent-1",
@@ -768,7 +703,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["lookup_ticket"],
-        externalToolScopeIds: ["search"],
         runtimeContext: {
           connectionId: "client-b",
           agentId: "agent-1",
@@ -793,7 +727,6 @@ describe("listener runtime_start external tool bridge", () => {
       "anthropic/claude-sonnet-4",
       {
         clientToolAllowlist: ["lookup_ticket"],
-        externalToolScopeIds: ["search"],
         runtimeContext: {
           connectionId: "client-a",
           agentId: "agent-1",
@@ -806,7 +739,7 @@ describe("listener runtime_start external tool bridge", () => {
     ]);
   });
 
-  test("prefers the current turn controller for duplicate unscoped tool names", async () => {
+  test("prefers the current turn controller for duplicate tool names", async () => {
     const { runtime, sent: imessageSent } = createMockRuntime();
     const slackSent: ExternalToolCallRequestMessage[] = [];
     addMockConnection(runtime, "local-channels", slackSent);

@@ -4,8 +4,6 @@ import { LOCAL_TRANSCRIPT_MESSAGE_FORMAT } from "./local-transcript";
 import {
   conversationDirectories,
   projectedTranscriptMessages,
-  transcriptFormat,
-  transcriptMessageRows,
 } from "./transcript-search";
 import {
   emitTranscriptSearchNotice,
@@ -29,6 +27,10 @@ import {
   withBusyRetry,
   writeMetadata,
 } from "./transcript-search-sqlite-db";
+import {
+  transcriptFormat,
+  transcriptMessageRows,
+} from "./transcript-search-sqlite-rows";
 import {
   boundaryGuard,
   readCompleteLines,

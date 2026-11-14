@@ -24,7 +24,7 @@ const WAIT_SLICE_MS = 5;
 const PROCESS_START_PROBE_TIMEOUT_MS = 250;
 const MAX_CANDIDATE_SWEEP = 128;
 const INSTALLING_OWNER_NAME = ".installing";
-let cachedCurrentProcessStart: string | null | undefined;
+const PROCESS_START_RETRY_DELAY_MS = 5_000;
 
 export type DurableLockOwner = {
   token: string;
@@ -36,6 +36,8 @@ export type DurableFileLockOptions = {
   waitMs?: number;
   owner?: DurableLockOwner;
   isOwnerAlive?: (owner: DurableLockOwner) => boolean;
+  /** Deterministic identity input; retains the default reachability/reuse check. */
+  readProcessStart?: (pid: number, timeoutMs: number) => string | null;
   /** @deprecated Retained for source compatibility with the former file lock. */
   beforeExactUnlink?: (path: string) => void;
   /** Deterministic race injection used by the lock's adversarial tests. */
@@ -183,27 +185,36 @@ export function getProcessStart(
   }
 }
 
+/** A failed synchronous probe is retried only after a short cooldown. */
+export function createCurrentDurableLockOwner(
+  readStart: (timeoutMs: number) => string | null = (timeoutMs) =>
+    getProcessStart(process.pid, process.platform, undefined, timeoutMs),
+  now: () => number = () => performance.now(),
+): (processStartTimeoutMs?: number) => DurableLockOwner {
+  let cachedProcessStart: string | undefined;
+  let retryAt = -Infinity;
+  return (processStartTimeoutMs = PROCESS_START_PROBE_TIMEOUT_MS) => {
+    if (cachedProcessStart === undefined && now() >= retryAt) {
+      const processStart = readStart(processStartTimeoutMs);
+      // Measure from completion: a slow failed probe must still get the full
+      // cooldown. Null remains conservative for PID reuse and is never permanent.
+      if (processStart === null) retryAt = now() + PROCESS_START_RETRY_DELAY_MS;
+      else cachedProcessStart = processStart;
+    }
+    return {
+      token: randomUUID(),
+      pid: process.pid,
+      processStart: cachedProcessStart ?? null,
+    };
+  };
+}
+
+const readCurrentDurableLockOwner = createCurrentDurableLockOwner();
+
 export function currentDurableLockOwner(
   processStartTimeoutMs: number = PROCESS_START_PROBE_TIMEOUT_MS,
 ): DurableLockOwner {
-  let processStart = cachedCurrentProcessStart;
-  if (processStart === undefined) {
-    processStart = getProcessStart(
-      process.pid,
-      process.platform,
-      undefined,
-      processStartTimeoutMs,
-    );
-    // A short lock-acquisition deadline may not leave enough time for the first
-    // platform process probe. Cache only a proven identity so a transient null
-    // cannot poison every later owner token in this long-lived daemon.
-    if (processStart !== null) cachedCurrentProcessStart = processStart;
-  }
-  return {
-    token: randomUUID(),
-    pid: process.pid,
-    processStart: processStart ?? null,
-  };
+  return readCurrentDurableLockOwner(processStartTimeoutMs);
 }
 
 export function durableLockOwnerIsAlive(
@@ -540,6 +551,20 @@ export function acquireDurableFileLock(
 ): () => void {
   const waitMs = options.waitMs ?? 2_000;
   const now = options.now ?? Date.now;
+  // Learning this process's own creation identity is a cached, process-wide
+  // cost, and the answer is optional: recording a null start only weakens the
+  // PID-reuse check a later contender runs against this owner. The first
+  // Windows probe spawns a cold PowerShell that can outlast the whole wait, so
+  // charging it to the acquisition deadline left no budget for acquisition
+  // itself and every recovery path that yields once threw on its first retry —
+  // a lock left behind by a dead process stayed unreclaimable. Resolve the
+  // owner under its own short probe budget and start the deadline after it.
+  // The probe is synchronous, so its budget must not scale with waitMs: a
+  // multi-second PowerShell probe blocks the whole event loop. A timed-out
+  // probe records a null start and is retried after the cooldown.
+  const owner = options.owner ?? currentDurableLockOwner();
+  // Validate injected owners before constructing any path from their fields.
+  parseOwner(owner);
   const startedAt = now();
   const remainingProbeTimeoutMs = (): number => {
     const remaining = waitMs - (now() - startedAt);
@@ -554,20 +579,15 @@ export function acquireDurableFileLock(
   const lockPath = `${path}.lock`;
   const legacyMarkerPath = `${lockPath}.recovery`;
   const legacyOwnersPath = `${lockPath}-owners`;
-  const owner =
-    options.owner ?? currentDurableLockOwner(remainingProbeTimeoutMs());
-  // Validate injected owners before constructing any path from their fields.
-  parseOwner(owner);
+  const readProcessStart =
+    options.readProcessStart ??
+    ((pid: number, timeoutMs: number) =>
+      getProcessStart(pid, process.platform, undefined, timeoutMs));
   const isAlive =
     options.isOwnerAlive ??
     ((candidate: DurableLockOwner) =>
       durableLockOwnerIsAlive(candidate, (pid) =>
-        getProcessStart(
-          pid,
-          process.platform,
-          undefined,
-          remainingProbeTimeoutMs(),
-        ),
+        readProcessStart(pid, remainingProbeTimeoutMs()),
       ));
   sweepDeadCandidates(lockPath, parent, isAlive);
   const candidatePath = prepareCandidate(lockPath, parent, owner);

@@ -122,6 +122,58 @@ describe("JiebaTokenizer", () => {
     },
   );
 
+  realJiebaTest("transports Unicode through strict UTF-8 JSON lines", () => {
+    const normal = "中文搜索 OpenWrt 👤 😀";
+    const input = [
+      { id: 1, texts: [normal] },
+      { id: 2, texts: ["\udc64 \ud83d"] },
+      { id: 3, texts: [normal] },
+    ]
+      .map((request) => JSON.stringify(request))
+      .join("\n");
+    const result = spawnSync(pythonCommand, [pythonWorkerScript], {
+      input: `${input}\n`,
+      encoding: "utf8",
+      env: { ...process.env, PYTHONIOENCODING: "utf-8:strict" },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(
+      Array.from(result.stdout).every(
+        (character) => character.charCodeAt(0) < 128,
+      ),
+    ).toBe(true);
+    const responses = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(responses.map((response) => response.id)).toEqual([1, 2, 3]);
+    expect(responses[0].tokens[0]).toEqual(
+      expect.arrayContaining(["中文", "搜索", "openwrt", "👤", "😀"]),
+    );
+    expect(responses[1].tokens[0]).toEqual(
+      expect.arrayContaining(["\udc64", "\ud83d"]),
+    );
+    expect(responses[2].tokens).toEqual(responses[0].tokens);
+  });
+
+  realJiebaTest(
+    "keeps the real worker usable after lone surrogate tokens without retrying",
+    async () => {
+      const worker = new JiebaTokenizer({
+        command: pythonCommand,
+        args: [pythonWorkerScript],
+        retries: 0,
+        env: { PYTHONIOENCODING: "utf-8:strict" },
+      });
+      workers.push(worker);
+      const before = await worker.tokenize(["中文搜索 OpenWrt 👤 😀"]);
+      const [tokens] = await worker.tokenize(["\udc64 \ud83d"]);
+      expect(tokens).toEqual(expect.arrayContaining(["\udc64", "\ud83d"]));
+      expect(await worker.tokenize(["中文搜索 OpenWrt 👤 😀"])).toEqual(before);
+    },
+  );
+
   test("normalizes terms and drops punctuation-only tokens", () => {
     expect(
       normalizeJiebaTokens([" 中文 ", "/", "ＦＴＳ５", '"', "OpenWrt"]),

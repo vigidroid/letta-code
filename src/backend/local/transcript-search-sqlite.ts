@@ -10,7 +10,6 @@ import {
   parseQuery,
   projectedTranscriptMessages,
   toSearchResult,
-  transcriptMessageRows,
 } from "./transcript-search";
 import {
   emitTranscriptSearchNotice,
@@ -31,6 +30,7 @@ import {
   transcriptEntryKey,
   withIndexLock,
 } from "./transcript-search-sqlite-index";
+import { transcriptMessageRows } from "./transcript-search-sqlite-rows";
 import { readLineAt } from "./transcript-search-sqlite-source";
 import { searchableMessageText } from "./transcript-search-text";
 import {

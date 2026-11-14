@@ -18,22 +18,32 @@ import {
   prependReminderPartsToContent,
 } from "@/reminders/engine";
 import { buildListenReminderContext } from "@/reminders/listen-context";
+import { runWithRuntimeContext } from "@/runtime-context";
 import { trackBoundaryError } from "@/telemetry/error-reporting";
 import { replaceClientPreferences } from "@/tools/client-preferences";
 import { INTERACTIVE_USER_INPUT_TOOL_NAMES } from "@/tools/interactive-policy";
+import { resolveTurnToolSelection } from "@/tools/tool-policy";
 import { prepareToolExecutionContextForScope } from "@/tools/toolset";
 import { debugWarn, isDebugEnabled } from "@/utils/debug";
 import { detectShellContext } from "@/utils/shell-context";
 import { publishChannelRuntimeToolsForTurn } from "./channel-runtime-tools";
 import { resolveTurnExecutionConnectionId } from "./connection";
+import {
+  captureNotificationWait,
+  recordRuntimeSubmittingConnection,
+  resolveRuntimeToolOwner,
+} from "./external-tools";
 import { getInboundImageFailureModes } from "./image-policy";
 import { consumeInterruptQueue } from "./interrupts";
+import { getEffectiveMcpOriginatorId } from "./mcp-originator-scope";
 import {
   createListenerAgentModContext,
   createListenerModEvents,
+  ensureListenerModAdapter,
   ensureListenerModAdaptersForAgent,
 } from "./mod-adapter";
 import type { ConversationPermissionModeState } from "./permission-mode";
+import { retryApprovalRecoveryRead } from "./recovery-read";
 import { hasInterruptedCacheForScope } from "./runtime";
 import { emitListenerTurnStart } from "./turn-events";
 import {
@@ -81,6 +91,7 @@ export async function prepareListenerTurn(params: {
   turnLease: TurnLease;
   onStatusChange?: StartListenerOptions["onStatusChange"];
   connectionId?: string;
+  resolveClientMessageIds?: () => string[];
 }): Promise<ListenerTurnSetupResult> {
   const {
     msg,
@@ -93,6 +104,7 @@ export async function prepareListenerTurn(params: {
     turnLease,
     onStatusChange,
     connectionId,
+    resolveClientMessageIds,
   } = params;
   const isInterrupted = () =>
     turnLease.signal.aborted || !runtime.turnLifecycle.isCurrent(turnLease);
@@ -210,17 +222,21 @@ export async function prepareListenerTurn(params: {
       setCurrentAgentName(
         listenAgentMetadata?.name ?? cachedAgent?.name ?? null,
       );
-      const { parts: reminderParts } = await buildSharedReminderParts(
-        buildListenReminderContext({
-          agentId,
-          conversationId,
-          agentName: listenAgentMetadata?.name ?? null,
-          agentDescription: listenAgentMetadata?.description ?? null,
-          agentLastRunAt: listenAgentMetadata?.lastRunAt ?? null,
-          state: runtime.reminderState,
-          workingDirectory,
-          shellContext: detectShellContext(),
-        }),
+      const { parts: reminderParts } = await runWithRuntimeContext(
+        { executionSettings: runtime.executionSettings },
+        () =>
+          buildSharedReminderParts(
+            buildListenReminderContext({
+              agentId,
+              conversationId,
+              agentName: listenAgentMetadata?.name ?? null,
+              agentDescription: listenAgentMetadata?.description ?? null,
+              agentLastRunAt: listenAgentMetadata?.lastRunAt ?? null,
+              state: runtime.reminderState,
+              workingDirectory,
+              shellContext: detectShellContext(),
+            }),
+          ),
       );
       if (isInterrupted()) {
         return { kind: "interrupted" };
@@ -302,7 +318,7 @@ export async function prepareListenerTurn(params: {
   }
   const modAdapters = agentId
     ? await ensureListenerModAdaptersForAgent(runtime.listener, agentId)
-    : [];
+    : [ensureListenerModAdapter(runtime.listener)];
   runtime.transientChannelRuntimeTools = agentId
     ? await publishChannelRuntimeToolsForTurn(runtime.listener, {
         agent_id: agentId,
@@ -323,29 +339,72 @@ export async function prepareListenerTurn(params: {
   const environmentDeviceId = listenerOptions?.deviceId;
   if (msg.clientPreferences !== undefined)
     replaceClientPreferences(agentId, conversationId, msg.clientPreferences);
+  const toolRuntimeScope = {
+    agent_id: agentId,
+    conversation_id: conversationId,
+  };
+  if (connectionId) {
+    recordRuntimeSubmittingConnection(
+      runtime.listener,
+      toolRuntimeScope,
+      connectionId,
+    );
+  }
+  // Connection-level tools and policy apply to every turn on the runtime;
+  // this input's own fields override them for this turn only.
+  const toolOwner = resolveRuntimeToolOwner(
+    runtime.listener,
+    toolRuntimeScope,
+    connectionId,
+  );
+  const toolSelection = resolveTurnToolSelection(
+    {
+      clientToolset: msg.clientToolset,
+      clientToolAllowlist: msg.clientToolAllowlist,
+      excludeInteractiveTools: msg.excludeInteractiveTools,
+    },
+    toolOwner.toolPolicy,
+  );
   const preparedToolContext = await prepareToolExecutionContextForScope({
+    readScopeState: (read) =>
+      retryApprovalRecoveryRead(
+        read,
+        () => {
+          if (isInterrupted()) throw new Error("Cancelled by user");
+        },
+        turnLease.signal,
+      ),
     connectionId: executionConnectionId,
     environmentDeviceId,
     agentId,
     conversationId,
     actingUserId: msg.actingUserId,
     suppressActingUserFallback: msg.suppressActingUserFallback,
-    clientToolset: msg.clientToolset,
-    clientToolAllowlist: msg.clientToolAllowlist,
+    mcpOriginatorSuperRunId: getEffectiveMcpOriginatorId(msg),
+    resolveClientMessageIds,
+    turnStartedAt: msg.receivedAt,
+    externalToolOwnerConnectionId: toolOwner.connectionId,
+    clientToolset: toolSelection.clientToolset,
+    clientToolAllowlist: toolSelection.clientToolAllowlist,
     // Honor explicit client exclusions; headless execution does not block questions.
-    ...(msg.excludeInteractiveTools
+    ...(toolSelection.excludeInteractiveTools
       ? { exclude: [...INTERACTIVE_USER_INPUT_TOOL_NAMES] }
       : {}),
-    externalToolScopeIds: msg.externalToolScopeIds,
     workingDirectory,
     permissionModeState,
     skillsDirectory: listenerOptions?.skillsDirectory,
     skillSources: runtime.skillSources,
+    bundledSkills: runtime.bundledSkills,
     workspaceSandbox: runtime.workspaceSandbox,
     executionSettings: runtime.executionSettings,
+    foregroundYieldMs: toolOwner.toolPolicy?.foreground_yield_ms,
     cachedAgent,
     ...(agentId ? { modContext: createListenerAgentModContext(agentId) } : {}),
     modAdapters,
+    shouldEnqueueBackground: captureNotificationWait(
+      runtime.listener,
+      toolRuntimeScope,
+    ),
     modEvents: createListenerModEvents(modAdapters),
   });
   if (isInterrupted()) {
@@ -358,6 +417,7 @@ export async function prepareListenerTurn(params: {
       workingDirectory,
       skillsDirectory: listenerOptions?.skillsDirectory,
       skillSources: runtime.skillSources,
+      bundledSkills: runtime.bundledSkills,
     })
   ).availableSkills;
   if (isInterrupted()) {
@@ -376,6 +436,7 @@ export async function prepareListenerTurn(params: {
       workingDirectory,
       skillsDirectory: listenerOptions?.skillsDirectory,
       skillSources: runtime.skillSources,
+      bundledSkills: runtime.bundledSkills,
     },
   );
   if (isInterrupted()) return { kind: "interrupted" };
