@@ -44,6 +44,7 @@ import {
   formatExternalCodingAgentId,
   parseExternalCodingAgentId,
 } from "./external-coding-agent";
+import { prependParentContext } from "./external-fork-context";
 import { connectRemoteWorkerWithRetry } from "./remote-connect-retry";
 import { resolveExternalWorkerComputer } from "./remote-external-worker-computer";
 import {
@@ -472,8 +473,9 @@ export async function launchRemoteExternalCodingAgent(
   };
   let connectionId = "";
   let deviceId = "";
+  let environmentId = "";
   let supportsSteering = false;
-  let sendsForkContext = false;
+  let usesHarnessField = false;
   const resolveComputer = deps.resolveComputer ?? resolveExternalWorkerComputer;
   function configureComputer(resolved: {
     connectionId: string;
@@ -481,17 +483,15 @@ export async function launchRemoteExternalCodingAgent(
   }): string | undefined {
     if (resolved.environment.metadata?.launch_subagent_notify_caller !== true)
       return formatOutdatedComputerError(type, computer);
-    sendsForkContext =
-      resolved.environment.metadata?.external_fork_context === true;
-    if (params.forkContext && !sendsForkContext)
-      return `Update Letta Code on ${computer} to fork external workers with destination-local history files.`;
-    sendsForkContext ||=
+    usesHarnessField =
+      resolved.environment.metadata?.external_fork_context === true ||
       (compareSemver(
         resolved.environment.metadata?.lettaCodeVersion ?? "",
         "0.34.40",
       ) ?? -1) >= 0;
     connectionId = resolved.connectionId;
     deviceId = resolved.environment.deviceId;
+    environmentId = resolved.environment.id;
     supportsSteering = resolved.environment.metadata?.subagent_message === true;
     return undefined;
   }
@@ -511,6 +511,19 @@ export async function launchRemoteExternalCodingAgent(
     );
   }
   params.signal?.throwIfAborted();
+
+  let launchPrompt = params.prompt;
+  if (params.forkContext) {
+    const prepared = await prependParentContext({
+      prompt: launchPrompt,
+      parentAgentId: parentScope.agentId,
+      parentConversationId: parentScope.conversationId,
+      signal: params.signal,
+      allowOversizedSummary: false,
+    });
+    if ("error" in prepared) return fail("launch_request", prepared.error);
+    launchPrompt = prepared.prompt;
+  }
 
   const connect = () =>
     (deps.connect ?? defaultConnect)(connectionId, parentScope);
@@ -543,10 +556,10 @@ export async function launchRemoteExternalCodingAgent(
           : {}),
       },
       args: {
-        ...(sendsForkContext
-          ? { harness: type, fork_context: params.forkContext === true }
+        ...(usesHarnessField
+          ? { harness: type, fork_context: false }
           : { subagent_type: type }),
-        prompt: params.prompt,
+        prompt: launchPrompt,
         description: params.description,
         ...(params.model ? { model: params.model } : {}),
         ...(params.mcp ? { mcp: params.mcp } : {}),
@@ -569,7 +582,9 @@ export async function launchRemoteExternalCodingAgent(
       let resolved: Awaited<ReturnType<typeof resolveComputer>>;
       try {
         resolved = await resolveComputer(
-          isCloudEnvironmentSelector(computer) ? deviceId : computer,
+          params.forkContext || isCloudEnvironmentSelector(computer)
+            ? deviceId
+            : computer,
           parentScope,
         );
       } catch (resolveError) {
@@ -579,7 +594,11 @@ export async function launchRemoteExternalCodingAgent(
           );
         throw resolveError;
       }
-      if (resolved.connectionId === connectionId) throw error;
+      if (
+        resolved.connectionId === connectionId ||
+        (params.forkContext && resolved.environment.id !== environmentId)
+      )
+        throw error;
       const outdated = configureComputer(resolved);
       if (outdated) throw new Error(outdated);
       params.signal?.throwIfAborted();
