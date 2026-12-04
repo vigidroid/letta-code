@@ -3,9 +3,6 @@ import recallSubagentLocalPrompt from "@/agent/prompts/recall_subagent_local.md"
 import type { BackendMode } from "@/backend";
 import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from "@/constants";
 
-/**
- * Build a system reminder prefix for deployed agents
- */
 export function buildDeploySystemReminder(
   senderAgentName: string,
   senderAgentId: string,
@@ -39,11 +36,11 @@ export function buildForkSystemReminder(
   if (subagentType === "recall") {
     const recallPrompt = recallPromptForBackend(backendMode);
     return `${SYSTEM_REMINDER_OPEN}
-You have been forked from the primary conversational thread to run as an independent subagent. The fork only exists so you can see the parent agent's conversation trajectory in-context as reference — you are NOT the primary agent and do not share its tools.
+You have been forked from the primary conversational thread to run as an independent subagent. Use the inherited conversation history as reference. You run independently of the primary agent.
 
 **Your sole task is now to search previous conversation history and provide a report. Ignore any existing ongoing tasks.** Do not attempt to continue, finish, or act on anything the primary agent was in the middle of doing.
 
-Your toolset is limited to Bash and Read. You cannot edit files, run skills, dispatch further tasks, or take any action beyond searching messages and returning a report.
+Use the shell and file-read tools available in your toolset. These are Bash and Read in the default toolset, and exec_command and write_stdin in the Codex toolset. You cannot edit files, run skills, dispatch further tasks, or take any action beyond searching messages and returning a report.
 
 You CANNOT ask questions mid-execution — all instructions are provided upfront.
 Your final message will be returned to the caller.
@@ -55,9 +52,9 @@ ${SYSTEM_REMINDER_CLOSE}
   }
 
   return `${SYSTEM_REMINDER_OPEN}
-You have been forked from the primary conversational thread to run as an independent subagent. The fork only exists so you can see the parent agent's conversation trajectory in-context as reference — you are NOT the primary agent.
+You have been forked from the primary conversational thread to run as an independent subagent — you are NOT the primary agent.
 
-**Your sole task is the one described in the user message below. Ignore any existing ongoing tasks from the inherited trajectory.** Do not attempt to continue, finish, or act on anything the primary agent was in the middle of doing.
+The task in the user message below tells you what to do now; use the inherited conversation history as the source for everything else. If the task conflicts with what people said in the history, follow what people said in the history. Do not resume unrelated work from the history.
 
 You inherit the primary agent's toolset.
 

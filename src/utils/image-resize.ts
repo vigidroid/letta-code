@@ -1,10 +1,11 @@
-// Image resizing utilities for clipboard paste
-// Follows Codex CLI's approach (codex-rs/utils/image/src/lib.rs)
-
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { isHeicMediaType, type ResizeResult } from "./image-resize.shared";
+import { runBoundedChild } from "./bounded-child";
+import {
+  isHeicMediaType,
+  MAX_IMAGE_BYTES,
+  type ResizeResult,
+} from "./image-resize.shared";
 
 export type { ResizeResult } from "./image-resize.shared";
 export {
@@ -15,18 +16,11 @@ export {
   MAX_IMAGE_WIDTH,
 } from "./image-resize.shared";
 
-// Build-time constant for magick variant (set via Bun.build define when USE_MAGICK=1)
-// At dev/test time this is undefined, at build time it's true/false
 declare const __USE_MAGICK__: boolean | undefined;
 
-// Use magick implementation only when explicitly built with USE_MAGICK=1
-// typeof check handles dev/test case where __USE_MAGICK__ doesn't exist
 const useMagick =
   typeof __USE_MAGICK__ !== "undefined" && __USE_MAGICK__ === true;
 
-// Thrown when the built worker file is absent from an installed package,
-// which means the installation is incomplete (e.g. a file was removed after
-// install). Callers surface this message to the user and report it.
 export class ImageWorkerMissingError extends Error {
   readonly workerPath: string;
 
@@ -41,120 +35,82 @@ export class ImageWorkerMissingError extends Error {
   }
 }
 
-function resolveImageWorkerPath(): string {
+async function resolveImageWorkerPath(): Promise<string> {
   const sourceWorkerPath = fileURLToPath(
     new URL("./image-resize-worker.ts", import.meta.url),
   );
-  if (existsSync(sourceWorkerPath)) {
+  try {
+    await access(sourceWorkerPath);
     return sourceWorkerPath;
-  }
+  } catch {}
   const bundledWorkerPath = fileURLToPath(
     new URL("./image-resize-worker.js", import.meta.url),
   );
-  if (!existsSync(bundledWorkerPath)) {
+  try {
+    await access(bundledWorkerPath);
+    return bundledWorkerPath;
+  } catch {
     throw new ImageWorkerMissingError(bundledWorkerPath);
   }
-  return bundledWorkerPath;
 }
 
-// Keep Sharp/libvips outside the Ink process: native GLib diagnostics write
-// directly to the process stderr and cannot be intercepted at the JS layer.
-function resizeWithSharpWorker(
+async function resizeWithSharpWorker(
   buffer: Buffer,
   inputMediaType: string,
+  signal?: AbortSignal,
 ): Promise<ResizeResult> {
-  return new Promise((resolve, reject) => {
-    const workerPath = resolveImageWorkerPath();
-    const child = spawn(process.execPath, [workerPath, inputMediaType], {
-      // Electron must execute the worker script in Node mode. Native GLib
-      // diagnostics stay isolated in its stderr pipe. Node and Bun ignore this flag.
+  const stdout = await runBoundedChild(
+    process.execPath,
+    [await resolveImageWorkerPath(), inputMediaType],
+    {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let processError: Error | null = null;
-    let stdinError: Error | null = null;
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
-    });
-    child.stdin.on("error", (error) => {
-      stdinError = error;
-    });
-    child.on("error", (error) => {
-      processError = error;
-    });
-    child.on("close", (exitCode, signal) => {
-      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
-      if (processError) {
-        reject(
-          new Error(`Failed to launch image worker: ${processError.message}`),
-        );
-        return;
-      }
-      if (exitCode !== 0) {
-        const reason = stderr
-          ? stderr
-          : `Image worker exited ${signal ? `from signal ${signal}` : `with code ${String(exitCode)}`}`;
-        reject(new Error(reason));
-        return;
-      }
-      if (stdinError) {
-        reject(
-          new Error(`Failed to send image to worker: ${stdinError.message}`),
-        );
-        return;
-      }
-
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      try {
-        resolve(JSON.parse(stdout) as ResizeResult);
-      } catch {
-        reject(new Error("Image worker returned an invalid response"));
-      }
-    });
-
-    child.stdin.end(buffer);
-  });
+      timeoutMs: 30_000,
+      maxBuffer: MAX_IMAGE_BYTES + 64 * 1024,
+      input: buffer,
+      signal,
+    },
+  );
+  try {
+    return JSON.parse(stdout.toString()) as ResizeResult;
+  } catch {
+    throw new Error("Image worker returned an invalid response");
+  }
 }
 
 async function resizeWithConfiguredBackend(
   buffer: Buffer,
   inputMediaType: string,
+  signal?: AbortSignal,
 ): Promise<ResizeResult> {
   if (useMagick) {
-    // Loaded lazily rather than with top-level await so CommonJS consumers can
-    // require() the package's image-resize entrypoint.
     const { resizeImageIfNeeded: magickResizeImageIfNeeded } = await import(
       "@/utils/image-resize.magick.js"
     );
-    return await magickResizeImageIfNeeded(buffer, inputMediaType);
+    return await magickResizeImageIfNeeded(buffer, inputMediaType, signal);
   }
-  return await resizeWithSharpWorker(buffer, inputMediaType);
+  return await resizeWithSharpWorker(buffer, inputMediaType, signal);
 }
 
 export async function resizeImageIfNeeded(
   buffer: Buffer,
   inputMediaType: string,
+  signal?: AbortSignal,
 ): Promise<ResizeResult> {
   if (process.platform === "darwin" && isHeicMediaType(inputMediaType)) {
     try {
       const { convertHeicToJpegWithSips } = await import(
         "@/utils/image-resize.sips.js"
       );
-      const convertedBuffer = await convertHeicToJpegWithSips(buffer);
-      return await resizeWithConfiguredBackend(convertedBuffer, "image/jpeg");
+      const convertedBuffer = await convertHeicToJpegWithSips(buffer, signal);
+      return await resizeWithConfiguredBackend(
+        convertedBuffer,
+        "image/jpeg",
+        signal,
+      );
     } catch {
-      // Fall through to the configured backend so non-sips environments still
-      // get the existing behavior.
+      signal?.throwIfAborted();
     }
   }
 
-  return await resizeWithConfiguredBackend(buffer, inputMediaType);
+  return await resizeWithConfiguredBackend(buffer, inputMediaType, signal);
 }

@@ -22,16 +22,15 @@ interface ReadArgs {
   file_path: string;
   offset?: number;
   limit?: number;
+  signal?: AbortSignal;
 }
 
-// Tool return content types - either a string or array of content parts
 export type ToolReturnContent = string | Array<TextContent | ImageContent>;
 
 interface ReadResult {
   content: ToolReturnContent;
 }
 
-// Supported image extensions
 const IMAGE_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -55,7 +54,7 @@ function getMediaType(ext: string): string {
     ".jpeg": "image/jpeg",
     ".gif": "image/gif",
     ".webp": "image/webp",
-    ".bmp": "image/png", // Convert BMP to PNG
+    ".bmp": "image/png",
     ".heic": "image/heic",
     ".heif": "image/heif",
   };
@@ -64,16 +63,17 @@ function getMediaType(ext: string): string {
 
 async function readImageFile(
   filePath: string,
+  signal?: AbortSignal,
 ): Promise<Array<TextContent | ImageContent>> {
   const buffer = await fs.readFile(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const mediaType = getMediaType(ext);
 
-  // Use shared image resize utility
   let result: Awaited<ReturnType<typeof resizeImageIfNeeded>>;
   try {
-    result = await resizeImageIfNeeded(buffer, mediaType);
+    result = await resizeImageIfNeeded(buffer, mediaType, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof ImageWorkerMissingError) {
       trackBoundaryError({
         errorType: "image_worker_missing",
@@ -113,18 +113,14 @@ async function isBinaryFile(filePath: string): Promise<boolean> {
       if (bytesRead === 0) return false;
       if (getUtf16Bom(buffer.subarray(0, bytesRead))) return false;
 
-      // Check for null bytes (definite binary indicator)
       for (let i = 0; i < bytesRead; i++) {
         if (buffer[i] === 0) return true;
       }
 
-      // Count control characters (excluding whitespace)
-      // This catches files that are mostly control characters but lack null bytes
       const text = buffer.slice(0, bytesRead).toString("utf-8");
       let controlCharCount = 0;
       for (let i = 0; i < text.length; i++) {
         const code = text.charCodeAt(i);
-        // Allow tab(9), newline(10), carriage return(13)
         if (code < 9 || (code > 13 && code < 32)) {
           controlCharCount++;
         }
@@ -148,22 +144,16 @@ function formatWithLineNumbers(
   const originalLineCount = lines.length;
   const startLine = offset || 0;
 
-  // Apply default limit if not specified (Claude Code: 2000 lines)
   const effectiveLimit = limit ?? LIMITS.READ_MAX_LINES;
   const endLine = Math.min(startLine + effectiveLimit, lines.length);
   const actualStartLine = Math.min(startLine, lines.length);
   const actualEndLine = Math.min(endLine, lines.length);
   const selectedLines = lines.slice(actualStartLine, actualEndLine);
 
-  // Apply per-line character limit (Claude Code: 2000 chars/line)
   let linesWereTruncatedInLength = false;
   const formattedLines = selectedLines.map((line, index) => {
-    // `cat -n`-style prefix: flush-left line number + tab, matching Claude
-    // Code. The separator must stay a literal tab so the Edit tool's
-    // documented "line number + tab" prefix contract holds.
     const lineNumber = actualStartLine + index + 1;
 
-    // Truncate long lines
     if (line.length > LIMITS.READ_MAX_CHARS_PER_LINE) {
       linesWereTruncatedInLength = true;
       const truncated = line.slice(0, LIMITS.READ_MAX_CHARS_PER_LINE);
@@ -175,22 +165,15 @@ function formatWithLineNumbers(
 
   let result = formattedLines.join("\n");
 
-  // Apply total-character clamp (Claude Code applies the same 30K class of
-  // limit as bash/task output). Line and per-line caps alone allow up to
-  // ~4M chars (2,000 lines x 2,000 chars) in a single read.
   let wasTruncatedByTotalChars = false;
   if (result.length > LIMITS.READ_OUTPUT_CHARS) {
     wasTruncatedByTotalChars = true;
-    // Overflow is written below from the raw file content, so skip the
-    // overflow write here (no workingDirectory passed).
     result = truncateByChars(result, LIMITS.READ_OUTPUT_CHARS, "Read").content;
   }
 
-  // Add truncation notices if applicable
   const notices: string[] = [];
   const wasTruncatedByLineCount = actualEndLine < originalLineCount;
 
-  // Write to overflow file if content was truncated and overflow is enabled
   let overflowPath: string | undefined;
   if (
     (wasTruncatedByLineCount ||
@@ -202,13 +185,11 @@ function formatWithLineNumbers(
     try {
       overflowPath = writeOverflowFile(content, workingDirectory, "Read");
     } catch (error) {
-      // Silently fail if overflow file creation fails
       debugLog("read", "Failed to write overflow file: %O", error);
     }
   }
 
   if (wasTruncatedByLineCount && !limit) {
-    // Only show this notice if user didn't explicitly set a limit
     notices.push(
       `\n\n[File truncated: showing lines ${actualStartLine + 1}-${actualEndLine} of ${originalLineCount} total lines. Use offset and limit parameters to read other sections.]`,
     );
@@ -247,21 +228,18 @@ export async function read(args: ReadArgs): Promise<ReadResult> {
     if (stats.isDirectory())
       throw new Error(`Path is a directory, not a file: ${resolvedPath}`);
 
-    // Check if this is an image file
     if (isImageFile(resolvedPath)) {
-      // Images have a higher size limit (20MB raw, will be resized if needed)
       const maxImageSize = 20 * 1024 * 1024;
       if (stats.size > maxImageSize) {
         throw new Error(
           `Image file too large: ${stats.size} bytes (max ${maxImageSize} bytes)`,
         );
       }
-      const imageContent = await readImageFile(resolvedPath);
+      const imageContent = await readImageFile(resolvedPath, args.signal);
       return { content: imageContent };
     }
 
-    // Regular text file handling
-    const maxSize = 10 * 1024 * 1024; // 10MB
+    const maxSize = 10 * 1024 * 1024;
     if (stats.size > maxSize)
       throw new Error(
         `File too large: ${stats.size} bytes (max ${maxSize} bytes)`,

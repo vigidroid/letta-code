@@ -1,30 +1,3 @@
-/**
- * Self-contained validator installed beside the MemFS pre-commit hook.
- *
- * It runs under Node because Letta Code requires Node ^22.23.4, ^24.22.1, or ^26.12.1. Keeping
- * the validator dependency-free lets Git execute it from agent and shared
- * memory repositories without resolving the Letta Code package at commit time.
- *
- * The optional tracked `.memfs.config.json` file accepts:
- * - `version`: the required config format version (currently 1)
- * - `maxFileCharacters`: a default cap for each projected memory Markdown file
- * - `maxCoreMemoryCharacters`: a cap for all root Markdown loaded into a v2
- *   agent's system prompt
- * - `fileCharacterLimits`: ordered glob overrides; the first match wins, and a
- *   null limit leaves matching files uncapped
- * - `maxDepth`: the number of directories allowed between the repo root and a
- *   projected memory file
- * - `readOnlyFiles`: repo-relative globs protecting any matching file's contents,
- *   path and Git mode against changes relative to HEAD
- *
- * File limits count the complete staged file, including frontmatter.
- *
- * Commits are blocked only by problems in files they add, change or remove.
- * Problems confined to untouched files predate the commit and print as
- * warnings, matching server-side push validation. `--audit`, a repository's
- * first commit and an approved config change validate the whole tree.
- */
-
 import {
   DEFAULT_MEMORY_CONSTRAINTS_CONFIG,
   MEMORY_CONSTRAINTS_CONFIG_PATH,
@@ -38,8 +11,10 @@ export const MEMORY_CONSTRAINTS_UPDATE_ENV = "LETTA_MEMORY_CONSTRAINTS_UPDATE";
 
 export const MEMORY_CONSTRAINTS_VALIDATOR_SCRIPT = String.raw`"use strict";
 
-const { execFileSync, spawn, spawnSync } = require("node:child_process");
-const { readFileSync } = require("node:fs");
+const { execFile, spawn } = require("node:child_process");
+const { constants } = require("node:fs");
+const { open } = require("node:fs/promises");
+const exec = require("node:util").promisify(execFile);
 const { resolve } = require("node:path");
 
 const CONFIG_PATH = ${JSON.stringify(MEMORY_CONSTRAINTS_CONFIG_PATH)};
@@ -51,23 +26,19 @@ const LAYOUT_POLICY_FILE = "letta-memory-layout-policy";
 const AUDIT_MODE = process.argv.includes("--audit");
 let activeLayoutPolicy = "legacy-only";
 
-function runGit(args, encoding = "utf8") {
-  return execFileSync("git", args, {
-    encoding,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+async function runGit(args, encoding = "utf8") {
+  const { stdout } = await exec("git", args, { encoding, windowsHide: true });
+  return stdout;
 }
 
-function gitSucceeds(args) {
-  return spawnSync("git", args, { stdio: "ignore" }).status === 0;
-}
-
-function stagedFile(path) {
-  return runGit(["show", ":" + path]);
-}
-
-function stagedMode(path) {
-  return runGit(["ls-files", "--stage", "--", path]).split(" ", 1)[0];
+async function gitSucceeds(args) {
+  try {
+    await runGit(args);
+    return true;
+  } catch (error) {
+    if (typeof error.code !== "number") throw error;
+    return false;
+  }
 }
 
 function parseConfig(content, errors) {
@@ -79,7 +50,7 @@ function parseConfig(content, errors) {
   }
 }
 
-function readLayoutPolicy() {
+async function readLayoutPolicy() {
   const layoutArgument = process.argv.indexOf("--layout");
   if (layoutArgument >= 0) {
     const policy = process.argv[layoutArgument + 1];
@@ -87,12 +58,29 @@ function readLayoutPolicy() {
       return policy;
     }
   }
+  const commonDir = (await runGit(["rev-parse", "--git-common-dir"])).trim();
+  let file;
   try {
-    const commonDir = runGit(["rev-parse", "--git-common-dir"]).trim();
-    return readFileSync(resolve(commonDir, LAYOUT_POLICY_FILE), "utf8").trim();
-  } catch {
-    return "legacy-only";
+    file = await open(resolve(commonDir, LAYOUT_POLICY_FILE), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   }
+  if (file) {
+    try {
+      const buffer = Buffer.alloc(256);
+      const { bytesRead } = await file.read(buffer);
+      if (bytesRead === buffer.length) throw new Error("Invalid memory layout policy");
+      const policy = buffer.toString("utf8", 0, bytesRead).trim();
+      if (!AUDIT_MODE || policy === "legacy-only" || policy === "shared-memory") return policy;
+      if (policy === "root-marker") {
+        return (await runGit(["rev-list", "-n", "1", "HEAD", "--", "MEMORY.md"])).trim()
+          ? "root-marker" : "legacy-only";
+      }
+    } finally {
+      await file.close();
+    }
+  }
+  return AUDIT_MODE && await gitSucceeds(["cat-file", "-e", "HEAD:MEMORY.md"]) ? "root-marker" : "legacy-only";
 }
 
 let scopedToChanges = false;
@@ -144,17 +132,17 @@ function report(errors) {
 
 async function main() {
   const errors = [];
-  const layoutPolicy = readLayoutPolicy();
+  const layoutPolicy = await readLayoutPolicy();
   activeLayoutPolicy = layoutPolicy;
-  const configChanged = !gitSucceeds([
+  const configChanged = !(await gitSucceeds([
     "diff",
     "--cached",
     "--quiet",
     "--",
     CONFIG_PATH,
-  ]);
-  const acceptedRevision = gitSucceeds(["rev-parse", "--verify", "HEAD"])
-    ? runGit(["rev-parse", "HEAD"]).trim()
+  ]));
+  const acceptedRevision = await gitSucceeds(["rev-parse", "--verify", "HEAD"])
+    ? (await runGit(["rev-parse", "HEAD"])).trim()
     : null;
   if (configChanged && process.env[CONFIG_UPDATE_ENV] !== "1") {
     errors.push(
@@ -162,12 +150,12 @@ async function main() {
     );
   }
 
-  const hasConfig = gitSucceeds(["cat-file", "-e", ":" + CONFIG_PATH]);
+  const hasConfig = await gitSucceeds(["cat-file", "-e", ":" + CONFIG_PATH]);
   const hasV2Root =
     layoutPolicy === "root-marker" &&
     (AUDIT_MODE ||
-      gitSucceeds(["cat-file", "-e", ":MEMORY.md"]) ||
-      gitSucceeds(["cat-file", "-e", "HEAD:MEMORY.md"]));
+      await gitSucceeds(["cat-file", "-e", ":MEMORY.md"]) ||
+      await gitSucceeds(["cat-file", "-e", "HEAD:MEMORY.md"]));
   if (!hasConfig && !hasV2Root) {
     report(errors);
     return;
@@ -175,12 +163,13 @@ async function main() {
 
   let config = DEFAULT_CONFIG;
   if (hasConfig) {
-    if (!stagedMode(CONFIG_PATH).startsWith("100")) {
+    const mode = (await runGit(["ls-files", "--stage", "--", CONFIG_PATH])).split(" ", 1)[0];
+    if (!mode.startsWith("100")) {
       errors.push(CONFIG_PATH + ": constraint config must be a regular file");
       report(errors);
     }
 
-    const parsedConfig = parseConfig(stagedFile(CONFIG_PATH), errors);
+    const parsedConfig = parseConfig(await runGit(["show", ":" + CONFIG_PATH]), errors);
     if (!parsedConfig || errors.length > 0) report(errors);
     config =
       layoutPolicy === "root-marker"
@@ -192,57 +181,49 @@ async function main() {
   // validation. Pre-existing problems elsewhere are reported as warnings.
   // Audits, first commits and approved policy changes check the whole tree.
   const changedPaths = !AUDIT_MODE && acceptedRevision && !configChanged
-    ? runGit(["diff", "--cached", "--name-only", "--no-renames", "-z", acceptedRevision, "--"]).split("\0").filter(Boolean)
+    ? (await runGit(["diff", "--cached", "--name-only", "--no-renames", "-z", acceptedRevision, "--"])).split("\0").filter(Boolean)
     : undefined;
   scopedToChanges = changedPaths !== undefined;
   const warnings = [];
   errors.push(...await validateMemoryTreeConstraints({
     async countCharacters(path) {
       return new Promise((resolveCount, reject) => {
-        const child = spawn("git", ["show", ":" + path], { stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn("git", ["show", ":" + path], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
         let characters = 0;
         let stderr = "";
         child.stdout.setEncoding("utf8");
         child.stdout.on("data", (chunk) => { for (const character of chunk) characters++; });
-        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.stderr.on("data", (chunk) => { if (stderr.length < 65536) stderr += chunk; });
         child.on("error", reject);
         child.on("close", (code) => code === 0 ? resolveCount(characters) : reject(new Error(stderr || "git show failed for " + path)));
       });
     },
     async listFiles() {
-      return runGit(["ls-files", "--stage", "-z"]).split("\0").filter(Boolean).map((entry) => {
+      return (await runGit(["ls-files", "--stage", "-z"])).split("\0").filter(Boolean).map((entry) => {
         const separator = entry.indexOf("\t");
         return { path: entry.slice(separator + 1), mode: entry.split(" ", 1)[0] };
       });
     },
     async readFile(path) {
-      return new Promise((resolveBytes, reject) => {
-        const child = spawn("git", ["show", ":" + path], { stdio: ["ignore", "pipe", "pipe"] });
-        const chunks = [];
-        let stderr = "";
-        child.stdout.on("data", (chunk) => chunks.push(chunk));
-        child.stderr.on("data", (chunk) => { stderr += chunk; });
-        child.on("error", reject);
-        child.on("close", (code) => code === 0 ? resolveBytes(Buffer.concat(chunks)) : reject(new Error(stderr || "git show failed for " + path)));
-      });
+      return runGit(["show", ":" + path], "buffer");
     },
   }, {
     config,
     layout: layoutPolicy,
-    requireRootMarker: AUDIT_MODE || gitSucceeds(["cat-file", "-e", "HEAD:MEMORY.md"]),
+    requireRootMarker: AUDIT_MODE || await gitSucceeds(["cat-file", "-e", "HEAD:MEMORY.md"]),
     changedPaths,
     warnings,
     acceptedTree: {
       async listFiles() {
         if (!acceptedRevision) return [];
-        return runGit(["ls-tree", "-r", "-z", acceptedRevision]).split("\0").filter(Boolean).map((entry) => {
+        return (await runGit(["ls-tree", "-r", "-z", acceptedRevision])).split("\0").filter(Boolean).map((entry) => {
           const separator = entry.indexOf("\t");
           return { path: entry.slice(separator + 1), mode: entry.split(" ", 1)[0] };
         });
       },
       async readFile(path) {
-        if (!acceptedRevision || !gitSucceeds(["cat-file", "-e", acceptedRevision + ":" + path])) return null;
-        return runGit(["show", acceptedRevision + ":" + path], null);
+        if (!acceptedRevision || !(await gitSucceeds(["cat-file", "-e", acceptedRevision + ":" + path]))) return null;
+        return runGit(["show", acceptedRevision + ":" + path], "buffer");
       },
     },
   }));

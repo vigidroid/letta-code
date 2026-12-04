@@ -1,11 +1,9 @@
 #!/bin/bash
-# Show current permission status when a permission request is made
 
 input=$(cat)
 tool_name=$(echo "$input" | jq -r '.tool_name')
 working_dir=$(echo "$input" | jq -r '.working_directory')
 
-# Colors for output
 BOLD='\033[1m'
 DIM='\033[2m'
 GREEN='\033[32m'
@@ -19,7 +17,6 @@ echo -e "${BOLD}═════════════════════�
 echo -e "${BOLD}Permission Request: ${BLUE}$tool_name${RESET}"
 echo -e "${BOLD}═══════════════════════════════════════════════════════════════${RESET}\n"
 
-# Function to display permissions from a file
 show_permissions() {
   local file="$1"
   local label="$2"
@@ -28,10 +25,23 @@ show_permissions() {
   echo -e "${color}${BOLD}$label${RESET}"
   echo -e "${DIM}$file${RESET}"
 
-  if [ -f "$file" ]; then
-    local allow=$(jq -r '.permissions.allow // [] | .[]' "$file" 2>/dev/null)
-    local deny=$(jq -r '.permissions.deny // [] | .[]' "$file" 2>/dev/null)
-    local ask=$(jq -r '.permissions.ask // [] | .[]' "$file" 2>/dev/null)
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    local permissions allow deny ask
+    if ! [ -f "$file" ] || ! permissions=$(jq -ces '
+      select(length == 1) | .[0] | select(type == "object")
+      | .permissions | if . == null then {} else . end
+      | select(type == "object")
+      | select(all(to_entries[] | select(.key == "allow" or .key == "deny" or .key == "ask");
+          .value | type == "array" and all(.[]; type == "string")))
+    ' "$file" 2>/dev/null); then
+      echo -e "  ${RED}Unable to read permissions (invalid or unreadable settings)${RESET}"
+      echo ""
+      return
+    fi
+
+    allow=$(jq -r '.allow[]?' <<< "$permissions")
+    deny=$(jq -r '.deny[]?' <<< "$permissions")
+    ask=$(jq -r '.ask[]?' <<< "$permissions")
 
     if [ -n "$allow" ] || [ -n "$deny" ] || [ -n "$ask" ]; then
       if [ -n "$allow" ]; then
@@ -63,20 +73,15 @@ show_permissions() {
   echo ""
 }
 
-# XDG config settings (~/.config/letta/settings.json)
 xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}"
 show_permissions "$xdg_config/letta/settings.json" "User Settings (XDG)" "$BLUE"
 
-# Legacy global settings (~/.letta/settings.json)
 show_permissions "$HOME/.letta/settings.json" "User Settings (Legacy)" "$BLUE"
 
-# Project settings (.letta/settings.json)
 show_permissions "$working_dir/.letta/settings.json" "Project Settings" "$YELLOW"
 
-# Project local settings (.letta/settings.local.json)
 show_permissions "$working_dir/.letta/settings.local.json" "Project Local Settings" "$GREEN"
 
 echo -e "${BOLD}═══════════════════════════════════════════════════════════════${RESET}\n"
 
-# Exit with code 1 to continue to normal permission flow (don't auto-allow/deny)
 exit 1

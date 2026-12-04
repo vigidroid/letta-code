@@ -182,9 +182,13 @@ export interface HeadlessBackendOptions {
   runMetadataBackend?: string;
 }
 
+const COMPLETED_REPLAY_LIMIT = 32;
+const COMPLETED_RUN_LIMIT = 1024;
+
 const FAKE_HEADLESS_MODEL = "dev/fake-headless";
 
 export const HEADLESS_BACKEND_CAPABILITIES: BackendCapabilities = {
+  streamResume: false,
   remoteMemfs: false,
   serverSideToolManagement: false,
   serverSecrets: false,
@@ -201,13 +205,8 @@ export class HeadlessBackend implements Backend {
   protected readonly store: LocalStore;
   private readonly executor: HeadlessTurnExecutor;
   private readonly runs = new Map<string, Run>();
-  // Keyed by localConversationKey: "default" is per-agent, so a bare
-  // conversation id would let two agents' default chats collide.
   private readonly activeRunByConversation = new Map<string, string>();
   private readonly runControllerByRunId = new Map<string, AbortController>();
-  // Fires when a run is cancelled (or its turn signal aborts) while the turn
-  // is still in async startup, so a hung startup promise cannot wedge the
-  // send: the startup awaits race this preemption.
   private readonly runStartupPreemptByRunId = new Map<string, () => void>();
   private readonly runChunksByRunId = new Map<
     string,
@@ -216,6 +215,7 @@ export class HeadlessBackend implements Backend {
   private readonly modelHandle: string;
   private readonly runIdPrefix: string;
   private readonly runMetadataBackend: string;
+  private readonly completedRunIds: string[] = [];
   private runSeq = 0;
 
   constructor(
@@ -234,6 +234,7 @@ export class HeadlessBackend implements Backend {
       storedMessageIdPrefix: "msg-fake-headless-",
       localMessageIdPrefix: "provider-msg-fake-headless-",
       ...storeOptions,
+      isConversationBusy: (key) => this.activeRunByConversation.has(key),
     });
     this.executor = executor;
   }
@@ -265,6 +266,13 @@ export class HeadlessBackend implements Backend {
 
   async retrieveConversation(conversationId: string): Promise<Conversation> {
     return this.store.retrievePublicConversation(conversationId);
+  }
+
+  listAllLocalConversations(agentId?: string): Conversation[] {
+    return this.store.listConversations({
+      agent_id: agentId,
+      limit: Number.MAX_SAFE_INTEGER,
+    });
   }
 
   async listConversations(...args: Parameters<Backend["listConversations"]>) {
@@ -380,8 +388,6 @@ export class HeadlessBackend implements Backend {
 
   async cancelConversation(...args: Parameters<Backend["cancelConversation"]>) {
     const [conversationIdOrAgentId] = args;
-    // Callers pass the agent id for a default conversation, else the
-    // conversation id; try both scoped keys before the agent-wide fallback.
     const runId =
       this.activeRunByConversation.get(
         localConversationKey(
@@ -403,8 +409,6 @@ export class HeadlessBackend implements Backend {
     }
     if (runId) {
       const controller = this.runControllerByRunId.get(runId);
-      // Captured before completeRun clears it: preemption must still reach a
-      // turn parked in hung startup.
       const preemptStartup = this.runStartupPreemptByRunId.get(runId);
       this.recordRunChunk(runId, {
         message_type: "stop_reason",
@@ -441,7 +445,6 @@ export class HeadlessBackend implements Backend {
       this.store.settleInterruptedToolCalls(run.agent_id);
     }
     const controller = this.runControllerByRunId.get(runId);
-    // Captured before completeRun clears it, as in cancelConversation.
     const preemptStartup = this.runStartupPreemptByRunId.get(runId);
     this.recordRunChunk(runId, {
       message_type: "stop_reason",
@@ -512,9 +515,6 @@ export class HeadlessBackend implements Backend {
     body: ConversationMessageCreateBody | ConversationMessageStreamBody,
     options?: { signal?: AbortSignal },
   ) {
-    // Honor a pre-aborted turn signal before persisting input or starting a
-    // run: a cancel that landed during pre-stream prep found no run to stop,
-    // so this send must not leave an orphaned active run behind.
     if (options?.signal?.aborted) {
       throw new APIUserAbortError();
     }
@@ -530,15 +530,6 @@ export class HeadlessBackend implements Backend {
         `Conversation ${conversationId} already has an active run (${activeRun.id})`,
       );
     }
-    // Settle any tool calls left without results from a prior interrupted turn.
-    // If the process was killed or the stream errored out before cancelConversation
-    // was called, orphaned tool_use blocks remain in the history. Anthropic rejects
-    // any subsequent turn that includes them, so we add synthetic error results here
-    // before assembling the context for the new turn.
-    //
-    // Skip when the incoming turn is an approval — that means the previous turn
-    // ended with requires_approval and the tool call is intentionally pending,
-    // waiting for the user's approval response in this very turn.
     const messages = (body as { messages?: unknown[] }).messages ?? [];
     const isApprovalTurn = messages.some(
       (m) => (m as { type?: string }).type === "approval",
@@ -555,17 +546,10 @@ export class HeadlessBackend implements Backend {
       turnInput.agentId,
       body,
     );
-    // Startup preemption: until a stream controller is registered, the cancel
-    // paths cannot abort provider work — and a hung prompt/provider startup
-    // would wedge the send forever. The cancel paths and the turn signal fire
-    // this deferred; the startup awaits below race it so a cancel unwinds the
-    // send promptly even when the startup promise never settles.
     let preemptStartup!: () => void;
     const startupPreempted = new Promise<never>((_, reject) => {
       preemptStartup = () => reject(new APIUserAbortError());
     });
-    // The preemption promise intentionally rejects and is only raced, so an
-    // abort after startup finished must never surface as unhandled.
     startupPreempted.catch(() => {});
     this.runStartupPreemptByRunId.set(run.id, preemptStartup);
     const preemptOnSignal = () => preemptStartup();
@@ -600,9 +584,6 @@ export class HeadlessBackend implements Backend {
           midConversationSystemPrompt?: string;
         };
     try {
-      // Deferred through Promise.resolve().then: a synchronously throwing
-      // override becomes a rejection the inner catch can failRun on instead
-      // of leaking an active run past the finally.
       const promptPromise = Promise.resolve().then(() =>
         this.resolveSystemPromptForTurn({
           conversationId: turnInput.conversationId,
@@ -616,11 +597,7 @@ export class HeadlessBackend implements Backend {
       try {
         resolvedPrompt = await Promise.race([promptPromise, startupPreempted]);
       } catch (error) {
-        // Swallow a late prompt rejection so it never surfaces unhandled.
         promptPromise.catch(() => {});
-        // Cancellation dominates a prep rejection: after Esc this is a user
-        // interrupt, never a stream error — and the run must not stay active
-        // even if the backend cancel failed to land.
         if (this.turnWasAborted(run.id, options?.signal)) {
           this.cancelUnobservedRun(run.id);
           throw new APIUserAbortError();
@@ -636,15 +613,11 @@ export class HeadlessBackend implements Backend {
         typeof resolvedPrompt === "string"
           ? undefined
           : resolvedPrompt.midConversationSystemPrompt;
-      // A cancel that landed during prompt prep found no registered
-      // controller to abort; re-check before starting provider execution so
-      // an already-cancelled run never begins orphaned provider work.
       if (this.turnWasAborted(run.id, options?.signal)) {
         this.cancelUnobservedRun(run.id);
         throw new APIUserAbortError();
       }
       let stream: Stream<LettaStreamingResponse>;
-      // Same sync-throw containment for injected executors.
       const executePromise = Promise.resolve().then(() =>
         this.executor.execute({
           conversationId: turnInput.conversationId,
@@ -660,10 +633,7 @@ export class HeadlessBackend implements Backend {
       try {
         stream = await Promise.race([executePromise, startupPreempted]);
       } catch (error) {
-        // Cancellation dominates a provider/startup rejection after Esc.
         if (this.turnWasAborted(run.id, options?.signal)) {
-          // Abort the controller a hung startup may still hand back, and
-          // swallow a late startup rejection.
           void executePromise.then(
             (late) => late.controller.abort(),
             () => {},
@@ -674,10 +644,6 @@ export class HeadlessBackend implements Backend {
         this.failRun(run.id, error);
         throw error;
       }
-      // The same race one await later: abort the fresh controller
-      // immediately instead of registering it for an already-cancelled run,
-      // and unwind as a user interrupt rather than returning a stream nobody
-      // will consume.
       if (this.turnWasAborted(run.id, options?.signal)) {
         stream.controller.abort();
         this.cancelUnobservedRun(run.id);
@@ -731,6 +697,7 @@ export class HeadlessBackend implements Backend {
       },
     } as Run;
     this.runs.set(run.id, run);
+    this.runChunksByRunId.set(run.id, []);
     this.activeRunByConversation.set(
       localConversationKey(conversationId, agentId),
       run.id,
@@ -800,10 +767,6 @@ export class HeadlessBackend implements Backend {
     this.runStartupPreemptByRunId.delete(runId);
   }
 
-  // Cancel a run whose turn was aborted while no stream controller was
-  // registered (mid prompt/provider prep): cancelConversation's controller
-  // abort is a no-op in that window, so close the run here instead. No-op
-  // when cancelConversation already recorded and completed the run.
   private cancelUnobservedRun(runId: string): void {
     const run = this.runs.get(runId);
     if (!run || isTerminalRun(run)) return;
@@ -814,19 +777,20 @@ export class HeadlessBackend implements Backend {
     this.completeRun(runId, "cancelled");
   }
 
-  // A turn is aborted once the caller's signal fired OR the run is already
-  // terminal: cancelConversation/cancelRun/cancelConversationRun can cancel
-  // backend-only during prep without aborting the request signal, and any
-  // further work from either path belongs to a cancelled run.
   private turnWasAborted(runId: string, signal?: AbortSignal): boolean {
     if (signal?.aborted) return true;
     const run = this.runs.get(runId);
     return run ? isTerminalRun(run) : false;
   }
 
-  // Only drop the entry this run owns: a stale run's cleanup must not clear
-  // a newer run's ownership of the same conversation.
   private releaseActiveRun(run: Run): void {
+    this.completedRunIds.push(run.id);
+    const expiredReplay = this.completedRunIds.at(-1 - COMPLETED_REPLAY_LIMIT);
+    if (expiredReplay) this.runChunksByRunId.delete(expiredReplay);
+    if (this.completedRunIds.length > COMPLETED_RUN_LIMIT) {
+      const oldest = this.completedRunIds.shift();
+      if (oldest) this.runs.delete(oldest);
+    }
     if (!run.conversation_id) return;
     const key = localConversationKey(run.conversation_id, run.agent_id);
     if (this.activeRunByConversation.get(key) === run.id) {
@@ -851,7 +815,6 @@ export class HeadlessBackend implements Backend {
       (recorded as { seq_id?: number }).seq_id = chunks.length + 1;
     }
     chunks.push(recorded);
-    this.runChunksByRunId.set(runId, chunks);
     return recorded;
   }
 
@@ -937,6 +900,12 @@ export class HeadlessBackend implements Backend {
         } catch (error) {
           backend.failRun(runId, error);
           throw error;
+        } finally {
+          const run = backend.runs.get(runId);
+          if (run && !isTerminalRun(run)) {
+            backend.cancelUnobservedRun(runId);
+            stream.controller.abort();
+          }
         }
       },
     } as unknown as Stream<LettaStreamingResponse>;

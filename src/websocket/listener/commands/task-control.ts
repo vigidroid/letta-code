@@ -1,4 +1,4 @@
-import type WebSocket from "ws";
+import WebSocket from "ws";
 import type { ConversationRuntimeScope } from "@/types/runtime-scope";
 import type {
   LaunchSubagentCommand,
@@ -7,6 +7,12 @@ import type {
   SubagentStopCommand,
 } from "@/types/subagent-protocol";
 import type { MonitorStopCommand } from "@/types/task-control-protocol";
+import {
+  getConversationRuntime,
+  getConversationRuntimeKey,
+  markLocalTurnScope,
+  markSidebandOnlyScope,
+} from "@/websocket/listener/runtime";
 import type { ListenerRuntime } from "@/websocket/listener/types";
 import { handleMonitorStopCommand } from "./monitors";
 import { stopListenerConversation } from "./stop-conversation";
@@ -47,6 +53,17 @@ export async function handleTaskControlCommand(
     runDetachedListenerTask,
     safeSocketSend,
   } = context;
+  const arrivedOnRelay =
+    connectionId !== undefined && connectionId === runtime.connectionId;
+  const sendReply = (response: { type: string }) => {
+    const replySocket =
+      socket.readyState !== WebSocket.OPEN &&
+      arrivedOnRelay &&
+      runtime.socket?.readyState === WebSocket.OPEN
+        ? runtime.socket
+        : socket;
+    safeSocketSend(replySocket, response, response.type, command.type);
+  };
   const execute = async () => {
     if (command.type === "subagent_stop" && command.conversation) {
       const response = await stopListenerConversation(
@@ -56,7 +73,7 @@ export async function handleTaskControlCommand(
             throw new Error("Listener cancellation is unavailable");
           }),
       );
-      safeSocketSend(socket, response, response.type, command.type);
+      sendReply(response);
       return;
     }
     if (command.type === "monitor_stop") {
@@ -69,18 +86,30 @@ export async function handleTaskControlCommand(
       safeSocketSend(socket, response, response.type, command.type);
       return;
     }
-    const parent = getOrCreateScopedRuntime(
-      runtime,
-      command.runtime.agent_id,
-      command.runtime.conversation_id,
-    );
+    const { agent_id, conversation_id } = command.runtime;
+    const sidebandOnly =
+      command.type !== "launch_subagent" || command.notify === "caller";
+    if (
+      sidebandOnly &&
+      !getConversationRuntime(runtime, agent_id, conversation_id)
+    ) {
+      markSidebandOnlyScope(
+        runtime,
+        getConversationRuntimeKey(agent_id, conversation_id),
+      );
+    }
+    const parent = getOrCreateScopedRuntime(runtime, agent_id, conversation_id);
+    if (!sidebandOnly) markLocalTurnScope(parent);
+    const deviceId = connectionId
+      ? runtime.connections.get(connectionId)?.options.deviceId
+      : undefined;
     const response =
       command.type === "launch_subagent"
         ? await handleLaunchSubagentCommand(command, parent, connectionId)
         : command.type === "subagent_message"
-          ? await handleSubagentMessageCommand(command, parent)
-          : await handleSubagentStopCommand(command, parent);
-    safeSocketSend(socket, response, response.type, command.type);
+          ? await handleSubagentMessageCommand(command, parent, { deviceId })
+          : await handleSubagentStopCommand(command, parent, deviceId);
+    sendReply(response);
   };
   if (
     command.type === "launch_subagent" ||

@@ -1,6 +1,6 @@
 {
   "name": "@letta-ai/letta-code",
-  "version": "0.34.61",
+  "version": "0.34.89",
   "lettaStartupLogProtocol": 1,
   "lettaConfigDirProtocol": 1,
   "description": "Letta Code is a CLI tool for interacting with stateful Letta agents from the terminal.",
@@ -42,12 +42,6 @@
     "dist/ask-user-question.js.map",
     "dist/ask-user-question.cjs",
     "dist/ask-user-question.cjs.map",
-    "dist/channels-public.js",
-    "dist/channels-public.js.map",
-    "dist/gateway-core.js",
-    "dist/gateway-core.js.map",
-    "dist/channels-slack.js",
-    "dist/channels-slack.js.map",
     "dist/channels-telegram.js",
     "dist/channels-telegram.js.map",
     "dist/types",
@@ -115,24 +109,6 @@
       "import": "./dist/schedules.js",
       "default": "./dist/schedules.js"
     },
-    "./channels": {
-      "types": "./dist/types/channels-public.d.ts",
-      "browser": "./dist/channels-public.js",
-      "import": "./dist/channels-public.js",
-      "default": "./dist/channels-public.js"
-    },
-    "./gateway-core": {
-      "types": "./dist/types/gateway-core.d.ts",
-      "browser": "./dist/gateway-core.js",
-      "import": "./dist/gateway-core.js",
-      "default": "./dist/gateway-core.js"
-    },
-    "./channels/slack": {
-      "types": "./dist/types/channels-slack.d.ts",
-      "browser": "./dist/channels-slack.js",
-      "import": "./dist/channels-slack.js",
-      "default": "./dist/channels-slack.js"
-    },
     "./channels/telegram": {
       "types": "./dist/types/channels-telegram.d.ts",
       "browser": "./dist/channels-telegram.js",
@@ -159,26 +135,30 @@
   },
   "dependencies": {
     "@cursor/sdk": "1.1.0",
-    "@earendil-works/pi-ai": "^1.5.2",
+    "@earendil-works/pi-ai": "^1.6.0",
     "@letta-ai/letta-agent-sdk": "0.8.38",
     "@letta-ai/letta-client": "^1.10.2",
     "@letta-ai/trajectory": "0.2.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@pierre/diffs": "1.2.2",
     "@scarf/scarf": "^1.4.0",
     "@shikijs/langs": "4.0.2",
+    "ajv": "8.20.0",
     "cron-parser": "^5.6.1",
     "cross-spawn": "^7.0.6",
-    "glob": "^13.0.0",
+    "glob": "^14.0.6",
     "ink": "5.2.1",
     "ink-link": "^4.1.0",
+    "minimatch": "^11.0.8",
     "node-pty": "^1.1.0",
     "open": "^10.2.0",
     "react": "18.2.0",
     "sharp": "^0.35.5",
     "shiki": "^4.0.2",
     "strip-ansi": "^7.2.0",
-    "ws": "^8.19.0"
+    "ws": "^8.19.0",
+    "zod": "4.6.7"
   },
   "optionalDependencies": {
     "@vscode/ripgrep": "^1.17.0"
@@ -199,7 +179,6 @@
     "ink-text-input": "^5.0.0",
     "lint-staged": "16.2.4",
     "madge": "^8.0.0",
-    "minimatch": "^10.0.3",
     "openai": "^6.48.0",
     "picomatch": "^2.3.1",
     "typescript": "^5.0.0"
@@ -214,6 +193,8 @@
     "check:exported-functions": "node scripts/check-exported-functions.js",
     "check:filename-casing": "node scripts/check-filename-casing.js",
     "check:file-size": "node scripts/check-source-file-size.js",
+    "check:sync-io": "node scripts/check-sync-io.js && bun test scripts/check-sync-io.test.js",
+    "test:shared-listener": "bun test scripts/bench",
     "check:module-ownership": "node scripts/check-module-ownership.js",
     "check:test-mock-isolation": "bun run scripts/check-test-mock-isolation.js",
     "check:test-coverage": "node scripts/check-test-coverage.cjs",
@@ -265,15 +246,6 @@
       "mcp-oauth": [
         "./dist/types/mcp-oauth-public.d.ts"
       ],
-      "channels": [
-        "./dist/types/channels-public.d.ts"
-      ],
-      "gateway-core": [
-        "./dist/types/gateway-core.d.ts"
-      ],
-      "channels/slack": [
-        "./dist/types/channels-slack.d.ts"
-      ],
       "channels/telegram": [
         "./dist/types/channels-telegram.d.ts"
       ],
@@ -287,8 +259,8 @@
   },
   "lettaLifecycleProtocol": 1,
   "lettaRuntimeGraphProtocol": 1,
-  "lettaRuntimeGraphSha512": "sha512-WIuDCHjU7HpMkupg3IJU9kpdNZeagbwQQttyZaFDwGbI5Joz+NYvDSWoXrYPaA1w2Oxy6HVIBBPtv/lzIoENmg==",
+  "lettaRuntimeGraphSha512": "sha512-OY1VLKZ4TLWJs0lIhBi5NWylaSt9SIwRJY3mcX+fx4zkFnenuLjHnFjXuMJIaAP+BrzbkuYaYXtzU/A/0kDljQ==",
   "patchedDependencies": {
-    "@earendil-works/pi-ai@1.5.2": "patches/@earendil-works%2Fpi-ai@1.5.2.patch"
+    "@earendil-works/pi-ai@1.6.0": "patches/@earendil-works%2Fpi-ai@1.6.0.patch"
   }
 }

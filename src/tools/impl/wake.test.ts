@@ -47,6 +47,15 @@ function cloudSchedule(overrides: Partial<CloudSchedule> = {}): CloudSchedule {
   };
 }
 
+function pausedCloudSchedule(): CloudSchedule {
+  return cloudSchedule({
+    id: "paused",
+    status: "paused",
+    schedule: { type: "recurring", cron_expression: "0 * * * *" },
+    next_scheduled_time: null,
+  });
+}
+
 function localTask(overrides: Partial<CronTask> = {}): CronTask {
   return {
     id: "schedule-local",
@@ -98,7 +107,7 @@ describe("Wake", () => {
         },
         {
           now: () => NOW,
-          listLocal: () => [],
+          listLocal: async () => [],
           listCloud: async () => ({
             scheduled_messages: [],
             has_next_page: false,
@@ -136,9 +145,7 @@ describe("Wake", () => {
     });
     expect(payload(result)).toMatchObject({
       id: "wake-cloud",
-      runner: "cloud",
       conversation_id: SCOPE.conversationId,
-      execution_target: "cloud-sandbox",
     });
   });
 
@@ -154,13 +161,13 @@ describe("Wake", () => {
         },
         {
           now: () => NOW,
-          listLocal: () => [],
+          listLocal: async () => [],
           listCloud: async () => ({
             scheduled_messages: [],
             has_next_page: false,
           }),
           resolvePlacement: async () => ({ runner: "local" as const }),
-          addLocal: (input) => {
+          addLocal: async (input) => {
             captured = input;
             return { task: localTask(), warning: "No listener is running." };
           },
@@ -177,8 +184,7 @@ describe("Wake", () => {
     });
     expect(payload(result)).toMatchObject({
       id: "schedule-local",
-      runner: "local",
-      warnings: ["No listener is running."],
+      warnings: ["This wake only fires while this session is running."],
     });
   });
 
@@ -188,13 +194,14 @@ describe("Wake", () => {
       wake(
         { action: "list" },
         {
-          listLocal: () => [
+          listLocal: async () => [
             localTask(),
             localTask({ id: "fired", status: "fired" }),
           ],
           listCloud: async () => ({
             scheduled_messages: [
               cloudSchedule(),
+              pausedCloudSchedule(),
               cloudSchedule({
                 id: "other",
                 conversation_id: "conv-other",
@@ -210,8 +217,9 @@ describe("Wake", () => {
       action: "listed",
       conversation_id: SCOPE.conversationId,
       wakes: [
-        { id: "schedule-local", runner: "local" },
-        { id: "schedule-cloud", runner: "cloud" },
+        { id: "schedule-local" },
+        { id: "schedule-cloud", status: "active" },
+        { id: "paused", status: "paused", scheduled_at: null },
       ],
     });
   });
@@ -222,7 +230,7 @@ describe("Wake", () => {
     const nullBacked = cloudSchedule({ conversation_id: null });
     let deleted = false;
     const deps = {
-      listLocal: () => [],
+      listLocal: async () => [],
       listCloud: async () => ({
         scheduled_messages: [
           nullBacked,
@@ -230,7 +238,7 @@ describe("Wake", () => {
         ],
         has_next_page: false,
       }),
-      getLocal: () => null,
+      getLocal: async () => null,
       getCloud: async () => nullBacked,
       deleteCloud: async () => {
         deleted = true;
@@ -242,7 +250,7 @@ describe("Wake", () => {
     );
     expect(payload(listed)).toMatchObject({
       conversation_id: "default",
-      wakes: [{ id: "schedule-cloud", runner: "cloud" }],
+      wakes: [{ id: "schedule-cloud" }],
     });
 
     const cancelled = await runWithRuntimeContext(defaultScope, () =>
@@ -262,8 +270,8 @@ describe("Wake", () => {
       wake(
         { action: "cancel", id: "schedule-cloud" },
         {
-          getLocal: () => null,
-          listLocal: () => {
+          getLocal: async () => null,
+          listLocal: async () => {
             listCalls += 1;
             return [];
           },
@@ -301,8 +309,8 @@ describe("Wake", () => {
       wake(
         { action: "cancel", id: "schedule-cloud" },
         {
-          getLocal: () => null,
-          listLocal: () => {
+          getLocal: async () => null,
+          listLocal: async () => {
             listCalls += 1;
             return [];
           },
@@ -335,8 +343,8 @@ describe("Wake", () => {
       wake(
         { action: "cancel", id: "missing" },
         {
-          getLocal: () => null,
-          listLocal: () => {
+          getLocal: async () => null,
+          listLocal: async () => {
             listCalls += 1;
             return [];
           },
@@ -368,7 +376,7 @@ describe("Wake", () => {
       wake(
         { action: "cancel", id: "schedule-cloud" },
         {
-          getLocal: () => null,
+          getLocal: async () => null,
           getCloud: async () => {
             throw new ApiRequestError("schedule service unavailable", 503, "");
           },
@@ -388,8 +396,8 @@ describe("Wake", () => {
       wake(
         { action: "cancel", id: "schedule-local" },
         {
-          getLocal: () => localTask(),
-          listLocal: () => {
+          getLocal: async () => localTask(),
+          listLocal: async () => {
             listCalls += 1;
             return [];
           },
@@ -400,7 +408,7 @@ describe("Wake", () => {
           getCloud: async () => {
             throw new Error("Cloud read should not be called");
           },
-          deleteLocal: (id) => {
+          deleteLocal: async (id) => {
             deletedId = id;
             return true;
           },
@@ -409,7 +417,7 @@ describe("Wake", () => {
     );
 
     expect(result.status).toBe("success");
-    expect(payload(result)).toMatchObject({ runner: "local" });
+    expect(payload(result)).not.toHaveProperty("runner");
     expect(listCalls).toBe(0);
     expect(deletedId).toBe("schedule-local");
   });
@@ -417,7 +425,7 @@ describe("Wake", () => {
   test("rejects ambiguous timing and high-frequency recurring wakes", async () => {
     const deps = {
       now: () => NOW,
-      listLocal: () => [],
+      listLocal: async () => [],
       listCloud: async () => ({
         scheduled_messages: [],
         has_next_page: false,
@@ -464,13 +472,13 @@ describe("Wake", () => {
         },
         {
           now: () => NOW,
-          listLocal: () => [],
+          listLocal: async () => [],
           listCloud: async () => ({
             scheduled_messages: [],
             has_next_page: false,
           }),
           resolvePlacement: async () => ({ runner: "local" as const }),
-          addLocal: (input) => {
+          addLocal: async (input) => {
             recurringInput = input;
             return {
               task: localTask({ recurring: true, cron: "0 * * * *" }),
@@ -496,7 +504,7 @@ describe("Wake", () => {
         },
         {
           now: () => NOW,
-          listLocal: () =>
+          listLocal: async () =>
             Array.from({ length: 20 }, (_, index) =>
               localTask({ id: `wake-${index}` }),
             ),
@@ -512,8 +520,39 @@ describe("Wake", () => {
     expect(payload(capped).error).toContain("max 20");
   });
 
+  test("creates a wake with 19 active wakes and a paused Cloud wake", async () => {
+    const result = await inScope(() =>
+      wake(
+        {
+          action: "create",
+          name: "next check",
+          prompt: "Check the build.",
+          after_seconds: 300,
+        },
+        {
+          now: () => NOW,
+          listLocal: async () =>
+            Array.from({ length: 19 }, (_, index) =>
+              localTask({ id: `active-${index}` }),
+            ),
+          listCloud: async () => ({
+            scheduled_messages: [pausedCloudSchedule()],
+            has_next_page: false,
+          }),
+          resolvePlacement: async () => ({ runner: "local" as const }),
+          addLocal: async () => ({ task: localTask() }),
+        },
+      ),
+    );
+
+    expect(result.status).toBe("success");
+  });
+
   test("requires an active runtime scope", async () => {
-    const result = await wake({ action: "list" }, { listLocal: () => [] });
+    const result = await wake(
+      { action: "list" },
+      { listLocal: async () => [] },
+    );
     expect(result.status).toBe("error");
     expect(payload(result).error).toContain("current agent and conversation");
   });
@@ -537,17 +576,18 @@ describe("Wake", () => {
       );
       expect(created.status).toBe("success");
       expect(payload(created)).toMatchObject({
-        runner: "local",
         conversation_id: scope.conversationId,
       });
-      expect(listTasks({ agent_id: scope.agentId })[0]?.timezone).toBe("UTC");
+      expect((await listTasks({ agent_id: scope.agentId }))[0]?.timezone).toBe(
+        "UTC",
+      );
 
       const id = String(payload(created).id);
       const listed = await runWithRuntimeContext(scope, () =>
         wake({ action: "list" }),
       );
       expect(payload(listed)).toMatchObject({
-        wakes: [{ id, runner: "local" }],
+        wakes: [{ id }],
       });
 
       const cancelled = await runWithRuntimeContext(scope, () =>
@@ -564,10 +604,10 @@ describe("Wake", () => {
 
 test("conversation stop deletes its Cloud schedules and preserves sibling schedules", async () => {
   const removed: string[] = [];
-  const own = cloudSchedule();
+  const own = pausedCloudSchedule();
   await inScope(() =>
     cancelConversationWakes(SCOPE, {
-      listLocal: () => [],
+      listLocal: async () => [],
       listCloud: async () => ({
         scheduled_messages: [
           own,

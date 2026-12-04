@@ -1,4 +1,3 @@
-import { execFile as execFileCb } from "node:child_process";
 import {
   constants,
   copyFileSync,
@@ -8,8 +7,8 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { getBackend } from "@/backend";
+import { execBounded } from "@/utils/bounded-process";
 import { debugWarn } from "@/utils/debug";
 import {
   commitMemoryWrite,
@@ -22,8 +21,6 @@ import {
   type PersonalityAssetId,
   resolvePersonalityIdFromTags,
 } from "./personality-presets";
-
-const execFile = promisify(execFileCb);
 
 export interface SeedPersonalityDefaultMemoryFilesParams {
   agentId: string;
@@ -93,10 +90,10 @@ async function hasMemoryFileHistory(
   relativePath: string,
 ): Promise<boolean> {
   try {
-    const { stdout } = await execFile(
+    const { stdout } = await execBounded(
       "git",
       ["log", "-1", "--format=%H", "--all", "--", relativePath],
-      { cwd: memoryDir, timeout: 10_000 },
+      { cwd: memoryDir, timeoutMs: 10_000 },
     );
     return stdout.trim().length > 0;
   } catch {
@@ -111,17 +108,13 @@ async function discardUncommittedFile(
 ): Promise<void> {
   try {
     unlinkSync(absolutePath);
-  } catch {
-    // The file may already have been removed by another cleanup path.
-  }
+  } catch {}
   try {
-    await execFile("git", ["reset", "--quiet", "--", relativePath], {
+    await execBounded("git", ["reset", "--quiet", "--", relativePath], {
       cwd: memoryDir,
-      timeout: 10_000,
+      timeoutMs: 10_000,
     });
-  } catch {
-    // A new file is not always staged when the write fails.
-  }
+  } catch {}
 }
 
 export async function seedPersonalityDefaultMemoryFiles(
@@ -189,7 +182,6 @@ export async function seedPersonalityDefaultMemoryFiles(
         reason: file.commitMessage,
         author: {
           agentId: params.agentId,
-          // Defaults belong to the preset, even when the agent was renamed.
           authorName: personality.label,
           authorEmail: `${params.agentId}@letta.com`,
         },

@@ -1,4 +1,6 @@
 import type WebSocket from "ws";
+import { decodeListenerFrame } from "./inbound-frame";
+import { safeSocketSend } from "./socket-send";
 import {
   MAX_PENDING_STARTUP_FRAME_BYTES,
   MAX_PENDING_STARTUP_FRAMES,
@@ -7,7 +9,6 @@ import {
 } from "./startup-frame-buffer";
 import type {
   ListenerRuntime,
-  StartListenerOptions,
   StartupFrameCapacity,
   StartupFrameHandoff,
   StartupIngressOwner,
@@ -49,54 +50,6 @@ export async function waitForStartupOrAbort(
   }
 }
 
-/**
- * The replacement lineage this client's reconnect chain belongs to.
- *
- * A live connection is authoritative. Otherwise the lineage comes from the
- * replacement this runtime was itself started from, which is what keeps a
- * multi-hop re-registration chain (`conn-1 -> conn-2 -> conn-3`) on the
- * original lineage even after the physical connection has been suspended and
- * its `ListenerConnectionState` is gone.
- */
-export function resolveStartupLineageId(
-  runtime: ListenerRuntime,
-  opts: Pick<StartListenerOptions, "connectionId" | "replacement">,
-): string {
-  return (
-    runtime.connections.get(opts.connectionId)?.startupOwner.lineageId ??
-    opts.replacement?.lineageId ??
-    opts.connectionId
-  );
-}
-
-/**
- * Claim the current generation of a lineage before the transport exists.
- *
- * The cloud client buffers ingress from the moment the control socket opens,
- * which is before the stream channel is prepared and therefore before any
- * connection can be opened. Reserving the owner first gives those frames an
- * exact lineage to be handed to if the attempt dies in that window.
- */
-export function reserveStartupIngressOwner(
-  runtime: ListenerRuntime,
-  opts: Pick<
-    StartListenerOptions,
-    "connectionId" | "replacement" | "connectionIdCanResume"
-  >,
-): StartupIngressOwner {
-  const lineageId = resolveStartupLineageId(runtime, opts);
-  const generation =
-    (runtime.startupGenerationByLineage.get(lineageId) ??
-      opts.replacement?.generation ??
-      0) + 1;
-  runtime.startupGenerationByLineage.set(lineageId, generation);
-  return {
-    lineageId,
-    generation,
-    handoffEnabled: opts.connectionIdCanResume !== false,
-  };
-}
-
 function emptyStartupFrameHandoff(): StartupFrameHandoff {
   return { kind: "frames", frames: [], byteLength: 0 };
 }
@@ -110,14 +63,6 @@ function exceededStartupCapacity(
   return null;
 }
 
-/**
- * Park this owner's still-unprocessed requestless frames for its successor.
- *
- * The buffer surrenders those frames, so repeated aborts of the same owner
- * park each frame exactly once. The lineage update is a single discriminated
- * state write: cumulative overflow replaces payload with bounded poison rather
- * than an empty handoff that a successor could accidentally accept.
- */
 export function handoffRequestlessStartupFrames(
   runtime: ListenerRuntime,
   owner: StartupIngressOwner,
@@ -177,9 +122,7 @@ export function poisonCurrentStartupIngressOwner(
 
 export type StartupFrameHandoffClaim = {
   readonly handoff: StartupFrameHandoff;
-  /** Commit only after the successor buffer has accepted the inherited state. */
   commit(): void;
-  /** Poison the lineage before an overflowing successor buffer clears itself. */
   poison(capacity: StartupFrameCapacity): void;
 };
 
@@ -203,8 +146,6 @@ export function claimRequestlessStartupFrameHandoff(
   return {
     handoff,
     commit: () => {
-      // Delete only the exact payload this claim exposed. A newer generation or
-      // concurrent handoff must never be erased by a stale activation.
       if (
         handoff.kind === "frames" &&
         runtime.startupGenerationByLineage.get(owner.lineageId) ===
@@ -215,9 +156,6 @@ export function claimRequestlessStartupFrameHandoff(
       }
     },
     poison: (capacity) => {
-      // Persist loss before StartupFrameBuffer.failOverflow() clears the local
-      // successor frames. Otherwise a later C could inherit A's retained frames
-      // and incorrectly treat the lineage as healthy after B's frames vanished.
       if (
         runtime.startupGenerationByLineage.get(owner.lineageId) ===
           owner.generation &&
@@ -237,6 +175,8 @@ export function activateStartupIngress(
   handleMessage: (data: WebSocket.RawData) => Promise<void>,
   isCurrentAndOpen: () => boolean,
   claimHandoff?: () => StartupFrameHandoffClaim,
+  prepare?: Parameters<StartupFrameBuffer["drainToLive"]>[2],
+  socket?: WebSocket,
 ): () => Promise<boolean> {
   return () => {
     const claim = claimHandoff?.() ?? {
@@ -259,6 +199,29 @@ export function activateStartupIngress(
     }
     if (!buffer.prepend(claim.handoff.frames)) return Promise.resolve(false);
     claim.commit();
-    return buffer.drainToLive(handleMessage, isCurrentAndOpen);
+    return buffer.drainToLive(
+      handleMessage,
+      isCurrentAndOpen,
+      prepare,
+      (frame, error) => {
+        if (!socket || !isCurrentAndOpen()) return;
+        const { command, scope } = decodeListenerFrame(frame);
+        if (!command) return;
+        const input = command.type === "input";
+        safeSocketSend(
+          socket,
+          {
+            type: input ? "input_accepted" : `${command.type}_response`,
+            request_id:
+              "request_id" in command ? command.request_id : undefined,
+            runtime: scope,
+            ...(input ? { accepted: false } : { success: false }),
+            error,
+          },
+          "listener_startup_admission_failed",
+          "listener_startup",
+        );
+      },
+    );
   };
 }

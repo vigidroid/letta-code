@@ -37,7 +37,10 @@ import { settingsManager } from "@/settings-manager";
 import { getToolNames } from "@/tools/manager";
 import type { ToolsetName, ToolsetPreference } from "@/tools/toolset";
 import { formatToolsetName } from "@/tools/toolset-labels";
-import { OPENAI_COMPATIBLE_PROXY_UPDATE_ARG } from "@/utils/openai-endpoint";
+import {
+  isOpenAICompatibleProxyModel,
+  OPENAI_COMPATIBLE_PROXY_UPDATE_ARG,
+} from "@/utils/openai-endpoint";
 
 import {
   deriveReasoningEffort,
@@ -334,21 +337,13 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
           model.registryHandle ??
           normalizeModelHandleForRegistry(modelHandle) ??
           modelHandle;
-        const modelUpdateArgs = model.updateArgs as
-          | {
-              reasoning_effort?: unknown;
-              enable_reasoner?: unknown;
-              service_tier?: unknown;
-              provider_category?: unknown;
-              openai_compatible_proxy?: unknown;
-            }
-          | undefined;
+        const modelUpdateArgs = model.updateArgs;
         const rawReasoningEffort = modelUpdateArgs?.reasoning_effort;
         const providerType = providerTypeFromUpdateArgs(modelUpdateArgs);
-        const isOpenAICompatibleProxy =
-          modelUpdateArgs?.[OPENAI_COMPATIBLE_PROXY_UPDATE_ARG] === true &&
-          providerType === "openai";
-        // Keep picker labels aligned with models that preserve xhigh separately from max.
+        const isOpenAICompatibleProxy = isOpenAICompatibleProxyModel(
+          providerType,
+          modelUpdateArgs?.[OPENAI_COMPATIBLE_PROXY_UPDATE_ARG],
+        );
         const usesDistinctXHighLabel =
           /Fable 5|Opus 4\.[78]|Opus 5|Sonnet 5|GPT-5\.6/.test(model.label);
         const reasoningLevel =
@@ -436,7 +431,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
           }
         }
 
-        // Switching models should discard any pending debounce from the previous model.
         resetPendingReasoningCycle();
 
         if (isAgentBusy()) {
@@ -489,9 +483,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
             phase: "running",
           });
 
-          // "default" is a virtual sentinel for the agent's primary history, not a
-          // real conversation object. When active, model changes must update the agent
-          // itself (otherwise the next agent sync will snap back).
           const conversationId = conversationIdRef.current;
           let conversationModelSettings:
             | AgentState["model_settings"]
@@ -530,9 +521,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
             ).context_window_limit;
           }
 
-          // The API may not echo reasoning_effort back, so populate it from
-          // model.updateArgs as a reliable fallback. An explicit null is the
-          // custom provider's Default selection and must clear stale flat state.
           const hasExplicitReasoningEffort =
             modelUpdateArgs !== undefined &&
             "reasoning_effort" in modelUpdateArgs;
@@ -600,16 +588,11 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
           setCurrentModelId(modelId);
           setTempModelOverride(null);
 
-          // Record the previous and new model in recents (by handle, since
-          // availableHandles in ModelSelector uses handles).
-          // The "from" model is added first so the "to" model ends up at the
-          // front of the list after both addRecentModel calls.
           if (currentModelHandle) {
             settingsManager.addRecentModel(currentModelHandle);
           }
           settingsManager.addRecentModel(modelHandle);
 
-          // Reset context token tracking since different models have different tokenizers
           resetContextHistory(contextTrackerRef.current);
           setCurrentModelHandle(modelHandle);
           setHasAvailableLocalModels(true);
@@ -876,7 +859,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
             return;
           }
 
-          // Wait for the remote block to pick up the git push
           cmd.update({
             output: "Waiting for changes to propagate...",
             phase: "running",
@@ -931,7 +913,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
               ) {
                 throw pollErr;
               }
-              // Transient API error — keep polling
             }
             await new Promise((r) => setTimeout(r, pollIntervalMs));
           }
@@ -1086,9 +1067,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
         });
 
         try {
-          // Spread existing compaction_settings to preserve model/other fields,
-          // only override the mode. If no model is configured, compact with
-          // the agent's own model.
           const existing = agentState?.compaction_settings;
           const existingModel = existing?.model?.trim();
           const nextCompactionSettings = {
@@ -1330,7 +1308,6 @@ export function useConfigurationHandlers(ctx: ConfigurationHandlersContext) {
 
       if (isAgentBusy()) {
         setActiveOverlay(null);
-        // For batch changes we can only queue one action; queue the first change.
         const first = changes[0];
         if (first) {
           const cmd =

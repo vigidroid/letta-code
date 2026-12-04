@@ -6,6 +6,7 @@ import type {
   SubagentMessageCommand,
   SubagentStopCommand,
 } from "@/types/subagent-protocol";
+import { isCloudRepositoryNames } from "@/utils/cloud-repository-roots";
 import { isAgentRuntimeScope } from "./protocol-validation";
 
 const ARGUMENTS = new Set([
@@ -15,10 +16,12 @@ const ARGUMENTS = new Set([
   "prompt",
   "description",
   "model",
+  "reasoning_effort",
   "agent_id",
   "conversation_id",
   "client_message_id",
   "computer",
+  "cloud_skill_repositories",
   "max_turns",
   "mcp",
 ]);
@@ -60,6 +63,7 @@ export function isLaunchSubagentCommand(
     "harness",
     "subagent_type",
     "model",
+    "reasoning_effort",
     "agent_id",
     "conversation_id",
     "client_message_id",
@@ -71,7 +75,11 @@ export function isLaunchSubagentCommand(
     )
       return false;
   }
-  // launchSubagent validates the MCP selection's contents.
+  if (
+    args.cloud_skill_repositories !== undefined &&
+    !isCloudRepositoryNames(args.cloud_skill_repositories)
+  )
+    return false;
   if (
     args.mcp !== undefined &&
     (!args.mcp || typeof args.mcp !== "object" || Array.isArray(args.mcp))
@@ -85,27 +93,14 @@ export function isLaunchSubagentCommand(
   );
 }
 
-// The external worker names an older client could send as `subagent_type`.
-// Frozen: new workers are only selectable through `harness`.
 const LEGACY_EXTERNAL_SUBAGENT_TYPES = new Set([
+  "antigravity",
   "claude-code",
   "codex",
   "cursor",
   "opencode",
 ]);
 
-/**
- * Translate wire launch arguments into Agent launch arguments.
- *
- * A command with `harness` or `fork_context` uses the current shape and passes
- * through unchanged. A command with only `subagent_type` may come from an older
- * client, where that field had its original meaning, so its value is mapped:
- * an external worker name becomes `harness`, `fork` becomes
- * `fork_context: true`, `general-purpose` becomes the default agent, and any
- * other name stays a Letta `subagent_type`. Those clients never forked an
- * external worker or `general-purpose`, so both map to `fork_context: false`
- * rather than inheriting the current fork-by-default.
- */
 export function toSubagentLaunchArgs(
   args: LaunchSubagentWireArgs,
 ): SubagentLaunchArgs {
@@ -151,6 +146,13 @@ export function isSubagentMessageCommand(
   if (!hasValidControlBase(value) || value.type !== "subagent_message")
     return false;
   return (
+    (value.persist_status === undefined ||
+      typeof value.persist_status === "boolean") &&
+    (value.worker_session_id === undefined ||
+      (typeof value.worker_session_id === "string" &&
+        value.worker_session_id.trim().length > 0)) &&
+    (value.notify_parent_on_completion === undefined ||
+      typeof value.notify_parent_on_completion === "boolean") &&
     typeof value.message === "string" &&
     value.message.trim().length > 0 &&
     (value.tool_call_id === undefined ||
@@ -170,6 +172,12 @@ export function isSubagentStopCommand(
       !value.client_message_id.trim())
   )
     return false;
+  if (value.worker_session_id !== undefined)
+    return (
+      typeof value.worker_session_id === "string" &&
+      value.worker_session_id.trim().length > 0 &&
+      value.conversation === undefined
+    );
   if (value.conversation === undefined) return true;
   const scope = value.conversation as Record<string, unknown> | null;
   return Boolean(

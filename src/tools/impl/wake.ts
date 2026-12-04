@@ -1,5 +1,6 @@
 import { CronExpressionParser } from "cron-parser";
 import { isLocalAgentId } from "@/agent/agent-id";
+import { resolveEffectiveAgentId } from "@/agent/subagents/ephemeral-subagent";
 import { ApiRequestError } from "@/backend/api/request";
 import {
   type CloudSchedule,
@@ -10,19 +11,11 @@ import {
   listCloudSchedulesByExactMatch,
 } from "@/backend/api/schedules";
 import { resolveBackendMode } from "@/backend/backend-mode";
-import {
-  type AddTaskInput,
-  addTask,
-  type CronTask,
-  deleteTask,
-  getTask,
-  isValidCron,
-  listTasks,
-  parseRfc3339Timestamp,
-} from "@/cron";
+import { addTask, deleteTask, getTask, listTasks } from "@/cron/cron-store";
+import type { AddTaskInput, CronTask } from "@/cron/cron-task-data";
+import { isValidCron, parseRfc3339Timestamp } from "@/cron/parse-interval";
 import {
   buildCloudScheduleInput,
-  CLOUD_EXECUTION_TARGET,
   resolveCronCreatePlacement,
 } from "@/cron/runner";
 import { getRuntimeActingUserId, getRuntimeContext } from "@/runtime-context";
@@ -47,7 +40,6 @@ interface WakeScope {
 
 interface WakeRecord {
   id: string;
-  runner: "local" | "cloud";
   name: string | null;
   prompt: string | null;
   recurring: boolean;
@@ -88,7 +80,7 @@ function result(
 
 function requireScope(): WakeScope {
   const context = getRuntimeContext();
-  const agentId = context?.agentId?.trim();
+  const agentId = resolveEffectiveAgentId(context?.agentId?.trim());
   const conversationId = context?.conversationId?.trim();
   if (!agentId || !conversationId) {
     throw new Error("Wake requires the current agent and conversation.");
@@ -188,7 +180,6 @@ function promptFromCloudSchedule(schedule: CloudSchedule): string | null {
 function localWakeRecord(task: CronTask): WakeRecord {
   return {
     id: task.id,
-    runner: "local",
     name: task.name,
     prompt: task.prompt,
     recurring: task.recurring,
@@ -201,7 +192,6 @@ function localWakeRecord(task: CronTask): WakeRecord {
 function cloudWakeRecord(schedule: CloudSchedule): WakeRecord {
   return {
     id: schedule.id,
-    runner: "cloud",
     name: schedule.name ?? null,
     prompt: promptFromCloudSchedule(schedule),
     recurring: schedule.schedule.type === "recurring",
@@ -210,7 +200,7 @@ function cloudWakeRecord(schedule: CloudSchedule): WakeRecord {
       schedule.schedule.type === "recurring"
         ? schedule.schedule.cron_expression
         : null,
-    status: "active",
+    status: schedule.status ?? "active",
   };
 }
 
@@ -219,10 +209,12 @@ async function listCurrentWakes(
   args: WakeArgs,
   deps: WakeDeps,
 ): Promise<{ wakes: WakeRecord[]; warnings: string[] }> {
-  const wakes = (deps.listLocal ?? listTasks)({
-    agent_id: scope.agentId,
-    conversation_id: scope.conversationId,
-  })
+  const wakes = (
+    await (deps.listLocal ?? listTasks)({
+      agent_id: scope.agentId,
+      conversation_id: scope.conversationId,
+    })
+  )
     .filter((task) => task.status === "active" || task.status === "paused")
     .map(localWakeRecord);
   const warnings: string[] = [];
@@ -250,7 +242,7 @@ async function listCurrentWakes(
       return { wakes, warnings };
     }
     warnings.push(
-      `Cloud wakes could not be listed: ${error instanceof Error ? error.message : String(error)}`,
+      `Wakes could not be listed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
@@ -323,8 +315,7 @@ async function createWake(
       action: "created",
       id: created.id,
       name,
-      runner: "cloud",
-      execution_target: targetDeviceId ?? CLOUD_EXECUTION_TARGET,
+      ...(targetDeviceId && { execution_target: targetDeviceId }),
       conversation_id: scope.conversationId,
       recurring: timing.recurring,
       ...(created.next_scheduled_at && {
@@ -345,15 +336,17 @@ async function createWake(
     prompt,
     scheduled_for: timing.scheduledFor,
   };
-  const created = (deps.addLocal ?? addTask)(input);
-  const warnings = [...current.warnings, created.warning].filter(
-    (warning): warning is string => Boolean(warning),
-  );
+  const created = await (deps.addLocal ?? addTask)(input);
+  const warnings = [
+    ...current.warnings,
+    created.warning
+      ? "This wake only fires while this session is running."
+      : undefined,
+  ].filter((warning): warning is string => Boolean(warning));
   return result("success", {
     action: "created",
     id: created.task.id,
     name,
-    runner: "local",
     conversation_id: scope.conversationId,
     recurring: timing.recurring,
     scheduled_at: created.task.scheduled_for,
@@ -370,19 +363,19 @@ async function cancelWake(
   if (!id) throw new Error("Wake cancel requires id.");
 
   args.signal?.throwIfAborted();
-  const local = (deps.getLocal ?? getTask)(id);
+  const local = await (deps.getLocal ?? getTask)(id);
   if (
     local?.agent_id === scope.agentId &&
     local.conversation_id === scope.conversationId &&
     (local.status === "active" || local.status === "paused")
   ) {
-    if (!(deps.deleteLocal ?? deleteTask)(id)) {
+    if (!(await (deps.deleteLocal ?? deleteTask)(id))) {
       throw new Error(`Wake ${id} was already removed.`);
     }
     return result("success", {
       action: "cancelled",
       id,
-      runner: "local",
+
       warnings: [],
     });
   }
@@ -420,7 +413,7 @@ async function cancelWake(
   return result("success", {
     action: "cancelled",
     id,
-    runner: "cloud",
+
     warnings: [],
   });
 }
@@ -456,7 +449,6 @@ export async function wake(
   }
 }
 
-/** Cancel only schedules belonging to the stopped conversation. */
 export async function cancelConversationWakes(
   scope: WakeScope,
   deps: WakeDeps = {},

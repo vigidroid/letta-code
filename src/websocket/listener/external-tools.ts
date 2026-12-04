@@ -1,12 +1,19 @@
 import type { ListenerExternalToolNotificationGuard } from "@/tools/external-tool-background-eligibility";
 import { enableListenerExternalToolBackground } from "@/tools/external-tool-background-eligibility";
 import { EXTERNAL_TOOL_FOREGROUND_INTERRUPTED } from "@/tools/external-tool-types";
+import { clampForegroundYieldMs } from "@/tools/foreground-yield";
+import { INTERACTIVE_USER_INPUT_TOOL_NAMES } from "@/tools/interactive-policy";
 import {
   type ExternalToolDefinition,
+  getExecutionContextById,
   registerExternalTools,
   setExternalToolExecutor,
   unregisterExternalTools,
 } from "@/tools/manager";
+import {
+  resolveTurnToolSelection,
+  type TurnToolSelection,
+} from "@/tools/tool-policy";
 import type {
   ExternalToolCallCancelMessage,
   ExternalToolCallRequestMessage,
@@ -18,6 +25,7 @@ import type {
   RuntimeToolPolicy,
 } from "@/types/protocol_v2";
 import { debugLog } from "@/utils/debug";
+import { GroupedMap } from "@/utils/grouped-map";
 import { createConnectionRequestKey } from "@/websocket/listener/connection";
 import { getConversationRuntimeKey } from "@/websocket/listener/runtime";
 import { isListenerTransportOpen } from "@/websocket/listener/transport";
@@ -26,26 +34,24 @@ import type {
   ListenerConnectionState,
   ListenerRuntime,
 } from "@/websocket/listener/types";
+import { encodeWireJson, sendWirePayload } from "./wire-payload";
 
 const EXTERNAL_TOOL_CALL_TIMEOUT_MS = 5 * 60 * 1000;
-/** One connection's tools and tool policy for one conversation. */
 interface RuntimeToolRegistration {
   connectionId: ListenerConnectionId;
   runtimeKey: string;
   tools: ExternalToolDefinition[];
   toolPolicy?: RuntimeToolPolicy;
-  /** Monotonic registration order; the newest registration wins ties. */
   sequence: number;
 }
 
-// Listener-level so conversation-runtime eviction keeps registrations alive.
 const registeredToolsByRuntime = new WeakMap<
   ListenerRuntime,
-  Map<string, RuntimeToolRegistration>
+  GroupedMap<string, RuntimeToolRegistration>
 >();
 const lastSubmittingConnectionByRuntime = new WeakMap<
   ListenerRuntime,
-  Map<string, ListenerConnectionId>
+  GroupedMap<string, ListenerConnectionId>
 >();
 let nextRegistrationSequence = 0;
 const connectionIdByRegistrationKey = new WeakMap<
@@ -71,7 +77,10 @@ function getPendingExternalToolCalls(runtime: ListenerRuntime) {
 function getRegisteredTools(runtime: ListenerRuntime) {
   let registeredTools = registeredToolsByRuntime.get(runtime);
   if (!registeredTools) {
-    registeredTools = new Map();
+    registeredTools = new GroupedMap((registration) => [
+      `connection:${registration.connectionId}`,
+      `runtime:${registration.runtimeKey}`,
+    ]);
     registeredToolsByRuntime.set(runtime, registeredTools);
   }
   return registeredTools;
@@ -80,7 +89,7 @@ function getRegisteredTools(runtime: ListenerRuntime) {
 function getLastSubmittingConnections(runtime: ListenerRuntime) {
   let connections = lastSubmittingConnectionByRuntime.get(runtime);
   if (!connections) {
-    connections = new Map();
+    connections = new GroupedMap((id) => [id]);
     lastSubmittingConnectionByRuntime.set(runtime, connections);
   }
   return connections;
@@ -192,6 +201,9 @@ function toExternalToolDefinition(
   return enableListenerExternalToolBackground(toolDefinition, {
     createNotificationGuard: () =>
       captureExternalToolNotificationGuard(listener, runtimeScope),
+    ...(tool.foreground_yield_ms !== undefined
+      ? { yieldMs: clampForegroundYieldMs(tool.foreground_yield_ms) }
+      : {}),
   });
 }
 
@@ -253,7 +265,7 @@ export function installExternalToolBridge(
       input,
     };
 
-    const requestFrame = JSON.stringify(request);
+    const requestFrame = encodeWireJson(request);
     const timeoutMs = context?.tool.timeoutMs ?? EXTERNAL_TOOL_CALL_TIMEOUT_MS;
     let cancellationRequested = false;
     let cancellationTimedOut = false;
@@ -281,6 +293,7 @@ export function installExternalToolBridge(
           connectionId: connection.id,
           isOwningTurnCurrent,
           requestFrame,
+          scope: requestRuntime,
           sentOn: writer,
           resolve: (response) => {
             resolve({
@@ -310,10 +323,18 @@ export function installExternalToolBridge(
               reject(new Error("External tool cancellation timed out"));
             }, options?.cancelTimeoutMs ?? 30_000);
             try {
-              connection.writer.send(pending.requestFrame);
+              if (
+                !sendWirePayload(
+                  connection.writer,
+                  pending.requestFrame,
+                  "external_tool_call_cancel",
+                  { scope: pending.scope },
+                ).accepted
+              )
+                throw new Error(
+                  "External tool cancellation could not be delivered",
+                );
               pending.sentOn = connection.writer;
-              // A foreground interrupt has no result consumer left. Send cancel,
-              // then release local state without waiting for confirmation.
               if (
                 context.signal?.reason === EXTERNAL_TOOL_FOREGROUND_INTERRUPTED
               ) {
@@ -330,7 +351,15 @@ export function installExternalToolBridge(
           context.signal.addEventListener("abort", onAbort, { once: true });
         }
         try {
-          writer.send(requestFrame);
+          if (
+            !sendWirePayload(writer, requestFrame, request.type, {
+              scope: requestRuntime,
+              canSend: () =>
+                runtime.pendingExternalToolCalls.has(requestKey) &&
+                (!isOwningTurnCurrent || isOwningTurnCurrent()),
+            }).accepted
+          )
+            throw new Error("External tool call could not be delivered");
           if (context?.signal?.aborted) onAbort?.();
         } catch (error) {
           clearTimeout(timeout);
@@ -367,6 +396,17 @@ export function installExternalToolBridge(
       if (onAbort) context?.signal?.removeEventListener("abort", onAbort);
     }
   });
+}
+
+export function isRemoteExternalTool(
+  toolName: string,
+  contextId: string | null,
+): boolean {
+  const context = contextId ? getExecutionContextById(contextId) : undefined;
+  const external = context?.externalTools.get(toolName);
+  return Boolean(
+    external && !external.executor && !context?.modTools.has(toolName),
+  );
 }
 
 export function registerRuntimeExternalTools(
@@ -412,7 +452,6 @@ export function registerRuntimeExternalTools(
       controllers.set(tool.registrationKey, connectionId);
     }
   }
-  // Delete first so a replacement moves to the end in registration order.
   registeredTools.delete(registrationScope);
   if (tools.length > 0 || toolPolicy !== undefined) {
     registeredTools.set(registrationScope, {
@@ -425,7 +464,6 @@ export function registerRuntimeExternalTools(
   }
 }
 
-/** Remember which connection last submitted input on a runtime. */
 export function recordRuntimeSubmittingConnection(
   runtime: ListenerRuntime,
   runtimeScope: RuntimeScope<string | null>,
@@ -437,14 +475,6 @@ export function recordRuntimeSubmittingConnection(
   );
 }
 
-/**
- * Pick the connection whose registration shapes a turn's tools. A client turn
- * uses its own connection when that connection registered tools here. Any
- * other turn (task notification, cron, recovery, or input relayed by a
- * connection without a registration, such as Cloud delivering to a registered
- * computer) uses the last connection that submitted input on this runtime if
- * it still has a registration here, else the newest registration.
- */
 export function resolveRuntimeToolOwner(
   runtime: ListenerRuntime,
   runtimeScope: RuntimeScope<string | null>,
@@ -471,7 +501,9 @@ export function resolveRuntimeToolOwner(
   let owner =
     lastSubmitter !== undefined ? registrationFor(lastSubmitter) : undefined;
   if (!owner) {
-    for (const registration of registeredTools?.values() ?? []) {
+    for (const registration of registeredTools
+      ?.group(`runtime:${runtimeKey}`)
+      .values() ?? []) {
       if (
         registration.runtimeKey === runtimeKey &&
         (!owner || registration.sequence > owner.sequence)
@@ -488,6 +520,25 @@ export function resolveRuntimeToolOwner(
   return {
     connectionId: owner.connectionId,
     ...(owner.toolPolicy ? { toolPolicy: owner.toolPolicy } : {}),
+  };
+}
+
+export function resolveRuntimeToolContextOptions(
+  runtime: ListenerRuntime,
+  scope: RuntimeScope<string | null>,
+  connectionId?: ListenerConnectionId,
+  overrides: TurnToolSelection = {},
+) {
+  const owner = resolveRuntimeToolOwner(runtime, scope, connectionId);
+  const selection = resolveTurnToolSelection(overrides, owner.toolPolicy);
+  return {
+    externalToolOwnerConnectionId: owner.connectionId,
+    clientToolset: selection.clientToolset,
+    clientToolAllowlist: selection.clientToolAllowlist,
+    ...(selection.excludeInteractiveTools
+      ? { exclude: [...INTERACTIVE_USER_INPUT_TOOL_NAMES] }
+      : {}),
+    foregroundYieldMs: owner.toolPolicy?.foreground_yield_ms,
   };
 }
 
@@ -540,19 +591,14 @@ export function handleExternalToolCallResponseCommand(
   return true;
 }
 
-/**
- * Resend requests still awaiting a response after the connection's socket was
- * replaced. A transient close (e.g. code 1001) can drop a frame that was
- * written just before it; without a resend the call waits out its timeout.
- * The server dedupes by request_id, so a request that did arrive is not
- * executed twice.
- */
 export function resendPendingExternalToolCallsForConnection(
   runtime: ListenerRuntime,
   connection: Pick<ListenerConnectionState, "id" | "writer">,
 ): void {
   const pendingExternalToolCalls = getPendingExternalToolCalls(runtime);
-  for (const [requestKey, pending] of pendingExternalToolCalls) {
+  for (const [requestKey, pending] of pendingExternalToolCalls.group(
+    connection.id,
+  )) {
     if (
       pending.connectionId !== connection.id ||
       pending.sentOn === connection.writer
@@ -565,7 +611,20 @@ export function resendPendingExternalToolCallsForConnection(
           "External tool call was not resent because its owning turn is no longer active.",
         );
       }
-      connection.writer.send(pending.requestFrame);
+      if (
+        !sendWirePayload(
+          connection.writer,
+          pending.requestFrame,
+          "external_tool_call",
+          {
+            scope: pending.scope,
+            canSend: () =>
+              pendingExternalToolCalls.has(requestKey) &&
+              (!pending.isOwningTurnCurrent || pending.isOwningTurnCurrent()),
+          },
+        ).accepted
+      )
+        throw new Error("External tool call could not be resent");
       pending.sentOn = connection.writer;
     } catch (error) {
       clearTimeout(pending.timeout);
@@ -581,7 +640,9 @@ export function rejectPendingExternalToolCallsForConnection(
   reason: string,
 ): void {
   const pendingExternalToolCalls = getPendingExternalToolCalls(runtime);
-  for (const [requestKey, pending] of pendingExternalToolCalls) {
+  for (const [requestKey, pending] of pendingExternalToolCalls.group(
+    connectionId,
+  )) {
     if (pending.connectionId !== connectionId) {
       continue;
     }
@@ -591,18 +652,17 @@ export function rejectPendingExternalToolCallsForConnection(
   }
 
   const lastSubmitters = lastSubmittingConnectionByRuntime.get(runtime);
-  for (const [runtimeKey, submitter] of lastSubmitters ?? []) {
-    if (submitter === connectionId) lastSubmitters?.delete(runtimeKey);
+  for (const runtimeKey of lastSubmitters?.group(connectionId).keys() ?? []) {
+    lastSubmitters?.delete(runtimeKey);
   }
   const registeredTools = registeredToolsByRuntime.get(runtime);
   if (!registeredTools) {
     return;
   }
   const controllers = getConnectionIdsByRegistrationKey(runtime);
-  for (const [registrationScope, registration] of registeredTools) {
-    if (registration.connectionId !== connectionId) {
-      continue;
-    }
+  for (const [registrationScope, registration] of registeredTools.group(
+    `connection:${connectionId}`,
+  )) {
     unregisterExternalTools(registration.tools);
     registeredTools.delete(registrationScope);
     for (const tool of registration.tools) {

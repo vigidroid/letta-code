@@ -27,6 +27,7 @@ import {
   encodeTurnFinishedScope,
   prepareTurnFinished,
   replayPendingTurnFinishedToConnection,
+  sweepExpiredTurnFinished,
   TURN_FINISHED_REPLAY_TTL_MS,
 } from "./turn-finished-replay";
 import { finishListenerTurn } from "./turn-terminal";
@@ -243,7 +244,6 @@ test("a backpressure drop replays turn_finished once to its replacement", async 
   expect(terminals[0]?.idempotency_key).toBe(
     store.read("agent-1", "conversation-1")?.terminals[0]?.id,
   );
-  // Local send settlement is not an application receipt.
   expect(store.read("agent-1", "conversation-1")?.terminals).toHaveLength(1);
   expect(
     acknowledgeTurnFinished({
@@ -561,9 +561,6 @@ test("agent-free App Server terminals are explicitly best effort", async () => {
         JSON.parse(payload) as { type?: string; idempotency_key?: string },
     )
     .find((frame) => frame.type === "turn_finished");
-  // Best effort still delivers the terminal; it simply never becomes
-  // replayable. The frame carries a transport sequence key, never a durable
-  // replay identity minted by the store.
   expect(terminal).toBeDefined();
   expect(store.read(null, "app-conversation")).toBeNull();
   expect(terminal?.idempotency_key).not.toMatch(
@@ -693,30 +690,36 @@ test("terminal replay identity survives an offline restart before 24 hours", () 
   );
 });
 
-test("terminal replay expires at 24 hours and removes an empty scope file", () => {
-  const directory = temporaryDirectory();
-  const startedAt = Date.UTC(2026, 0, 1);
-  setSystemTime(new Date(startedAt));
-  createTurnFinishedStore(directory).put("agent", "conversation", {
-    type: "turn_finished",
-    turn_id: "expired",
-    stop_reason: "end_turn",
-  });
-  const recordPath = join(
-    directory,
-    `${encodeTurnFinishedScope("agent", "conversation")}.json`,
-  );
-  expect(existsSync(recordPath)).toBe(true);
+test.each(["scoped read", "background sweep"])(
+  "%s expires terminal replay at 24 hours and removes the empty scope file",
+  async (operation) => {
+    const directory = temporaryDirectory();
+    const startedAt = Date.UTC(2026, 0, 1);
+    setSystemTime(new Date(startedAt));
+    createTurnFinishedStore(directory).put("agent", "conversation", {
+      type: "turn_finished",
+      turn_id: "expired",
+      stop_reason: "end_turn",
+    });
+    const recordPath = join(
+      directory,
+      `${encodeTurnFinishedScope("agent", "conversation")}.json`,
+    );
 
-  setSystemTime(new Date(startedAt + TURN_FINISHED_REPLAY_TTL_MS));
-  // Construction performs the global sweep even when this dormant/deleted
-  // runtime scope is never recreated or explicitly read.
-  createTurnFinishedStore(directory);
-  expect(existsSync(recordPath)).toBe(false);
-  expect(
-    readdirSync(directory).filter((name) => name.includes(".lock")),
-  ).toEqual([]);
-});
+    setSystemTime(new Date(startedAt + TURN_FINISHED_REPLAY_TTL_MS));
+    const reopened = createTurnFinishedStore(directory);
+    expect(existsSync(recordPath)).toBe(true);
+    if (operation === "scoped read") {
+      expect(reopened.read("agent", "conversation")).toBeNull();
+    } else {
+      await sweepExpiredTurnFinished(directory);
+    }
+    expect(existsSync(recordPath)).toBe(false);
+    expect(
+      readdirSync(directory).filter((name) => name.includes(".lock")),
+    ).toEqual([]);
+  },
+);
 
 test("expired terminals free the preserved 64-record capacity", () => {
   const directory = temporaryDirectory();
@@ -852,7 +855,6 @@ test("durable terminals require every expected consumer and reject foreign ACKs"
   expect(
     store.read("agent", "conversation")?.terminals[0]?.acknowledgedConsumerIds,
   ).toEqual(["slack:agent"]);
-  // Duplicate expected ACK is idempotent and cannot retire another consumer.
   expect(
     acknowledgeTurnFinished({
       agentId: "agent",
@@ -950,8 +952,6 @@ test("record locks never evict a live paused owner and recover a dead owner", ()
       processStart: "dead",
     }),
   );
-  // Allow real directory fsync latency on hosted macOS; the live-owner case
-  // above retains the intentionally tiny timeout assertion.
   const recovered = createTurnFinishedStore(directory, {
     lockAttempts: 100,
   }).put("agent", "conversation", {

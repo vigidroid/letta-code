@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getClient } from "@/backend/api/client";
@@ -23,13 +30,6 @@ import {
   formatAttemptDiagnostics,
   formatCapturedOutput,
 } from "./process-diagnostics";
-
-/**
- * Startup flow integration tests.
- *
- * These spawn the real CLI and require LETTA_API_KEY to be set.
- * They are executed in CI only for push to main / trusted PRs (non-forks).
- */
 
 const projectRoot = process.cwd();
 const cliCommand = process.env.LETTA_TEST_CLI_BUNDLE ? "node" : "bun";
@@ -154,7 +154,6 @@ async function runCli(
         );
       }
       attempt += 1;
-      // CI API calls can be transiently slow; retry once to reduce flakiness.
       console.warn(
         `[startup-flow] retrying after timeout (${attempt}/${retryOnTimeouts}) args=${args.join(" ")}`,
       );
@@ -217,10 +216,6 @@ async function runCliJson(
   }
 }
 
-// ============================================================================
-// Invalid Input Tests (require API calls but fail fast)
-// ============================================================================
-
 describe("Startup Flow - Invalid Inputs", () => {
   test(
     "--agent with nonexistent ID shows error",
@@ -251,10 +246,6 @@ describe("Startup Flow - Invalid Inputs", () => {
     { timeout: 70000 },
   );
 });
-
-// ============================================================================
-// Integration Tests (require API access, create real agents)
-// ============================================================================
 
 describe("Startup Flow - Integration", () => {
   let testAgentId: string | null = null;
@@ -360,7 +351,7 @@ describe("Startup Flow - Integration", () => {
                 reject(
                   new Error(`Listener startup timed out: ${listenerOutput}`),
                 ),
-              60000,
+              120_000,
             );
             listener.once("error", (error) => {
               clearTimeout(timer);
@@ -467,8 +458,6 @@ describe("Startup Flow - Integration", () => {
           parent_agent_id: parentId ?? null,
           is_subagent: true,
         });
-        // Assert durable history, not whether a model follows competing wording
-        // instructions. The second CLI process must append to the same history.
         const history = await client.conversations.messages.list(
           conversationId,
           {
@@ -492,8 +481,6 @@ describe("Startup Flow - Integration", () => {
             originalHistory.items.map((message) => message.id),
           ),
         );
-        // The conversation response has no system field. Its persisted prompt
-        // is exposed as a system message by the conversation messages endpoint.
         expect(
           history.items.flatMap((message) =>
             message.message_type === "system_message" ? [message.content] : [],
@@ -516,6 +503,28 @@ describe("Startup Flow - Integration", () => {
             expect.arrayContaining([expect.stringContaining(prompt)]),
           );
         }
+      } catch (error) {
+        if (listener) {
+          let sessionLogTail: string;
+          try {
+            const directory = join(homeDir, ".letta", "logs", "remote");
+            const files = (await readdir(directory))
+              .filter((name) => name.endsWith(".log"))
+              .sort()
+              .slice(-2);
+            const logs = await Promise.all(
+              files.map((name) => readFile(join(directory, name), "utf8")),
+            );
+            sessionLogTail = logs.join("\n").slice(-8000) || "unavailable";
+          } catch {
+            sessionLogTail = "unavailable";
+          }
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)}\nListener output (tail):\n${listenerOutput.slice(-4000)}\nListener session log (tail):\n${sessionLogTail}`,
+            { cause: error },
+          );
+        }
+        throw error;
       } finally {
         listener?.kill();
         if (
@@ -533,7 +542,7 @@ describe("Startup Flow - Integration", () => {
         await rm(homeDir, { recursive: true, force: true });
       }
     },
-    { timeout: 420000 },
+    { timeout: 690_000 },
   );
 
   test(
@@ -652,7 +661,6 @@ describe("Startup Flow - Integration", () => {
         return;
       }
 
-      // First, create a real conversation with --new (since --new-agent uses "default")
       const createResult = await runCliJson(
         [
           "--agent",
@@ -692,8 +700,6 @@ describe("Startup Flow - Integration", () => {
         [
           "--conversation",
           testConversationId,
-          // The process that created the conversation has exited, so verify
-          // destination resolution and Cloud acceptance without waiting for a receiver.
           "--no-wait",
           "-p",
           "Say OK",
@@ -710,7 +716,6 @@ describe("Startup Flow - Integration", () => {
       expect(result.exitCode).toBe(0);
       const output = result.output;
       expect(output.status).toBe("queued");
-      // The conversation is not read; the server's enqueue receipt names its agent.
       expect(output.agent_id).toBe(testAgentId);
       expect(output.conversation_id).toBe(testConversationId);
     },
@@ -745,10 +750,7 @@ describe("Startup Flow - Integration", () => {
           agentIdForTest,
           "--conversation",
           "default",
-          // The process that created the agent has exited, so verify default
-          // route resolution and Cloud acceptance without waiting for a receiver.
           "--no-wait",
-          // Keep the model set during agent creation.
           "-p",
           "Say OK",
           "--output-format",

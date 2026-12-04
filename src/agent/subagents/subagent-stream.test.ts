@@ -3,6 +3,12 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearSubagentsByIds,
+  generateSubagentId,
+  getSubagentByToolCallId,
+  registerSubagent,
+} from "@/agent/subagent-state";
+import {
   closeTaskProgressLog,
   openTaskProgressLog,
 } from "@/tools/impl/task-transcript";
@@ -26,8 +32,9 @@ const resultLine = JSON.stringify({
   is_error: false,
 });
 
-function createState(): ExecutionState {
+function createState(parentAgentId?: string): ExecutionState {
   return {
+    parentAgentId,
     agentId: null,
     conversationId: null,
     finalResult: null,
@@ -45,6 +52,64 @@ function processEvent(
 ): void {
   processStreamEvent(JSON.stringify(event), state, "subagent-1");
 }
+
+describe("ephemeral conversation init", () => {
+  test.each([
+    {
+      type: "explore",
+      parentAgentId: "agent-parent",
+      identity: {},
+      label: "subagent with a parent",
+    },
+    {
+      type: "reflection",
+      parentAgentId: "agent-parent",
+      identity: { agent_id: null },
+      label: "reflection with a parent",
+    },
+    {
+      type: "explore",
+      parentAgentId: undefined,
+      identity: { agent_id: null },
+      label: "subagent without a parent",
+    },
+  ])(
+    "records the conversation for a $label",
+    ({ type, parentAgentId, identity }) => {
+      const id = generateSubagentId();
+      registerSubagent(id, type, "Run a task", id, true, true, {
+        agentId: parentAgentId,
+      });
+      try {
+        const state = createState(parentAgentId);
+        processStreamEvent(
+          JSON.stringify({
+            type: "system",
+            subtype: "init",
+            ...identity,
+            conversation_id: "conv-child",
+          }),
+          state,
+          id,
+        );
+
+        const subagent = getSubagentByToolCallId(id);
+        expect(state.agentId).toBeNull();
+        expect(subagent?.agentId).toBeNull();
+        expect(subagent?.conversationId).toBe("conv-child");
+        if (parentAgentId) {
+          const url = new URL(subagent?.agentURL ?? "");
+          expect(url.pathname).toBe(`/chat/${parentAgentId}`);
+          expect(url.searchParams.get("conversation")).toBe("conv-child");
+        } else {
+          expect(subagent?.agentURL).toBeNull();
+        }
+      } finally {
+        clearSubagentsByIds([id]);
+      }
+    },
+  );
+});
 
 describe("hasSuccessfulToolCall", () => {
   test("rejects a final report after every tool call failed", () => {
@@ -115,14 +180,10 @@ describe("looksLikeTruncatedStreamJson", () => {
   });
 
   test("does not flag complete-but-unexpected JSON output", () => {
-    // Last line parses fine — this is a wrong-shape stream, not truncation,
-    // so retrying could double side effects for no reason.
     expect(looksLikeTruncatedStreamJson(`${initLine}\n`)).toBe(false);
   });
 
   test("does not flag a complete non-JSON line", () => {
-    // An invalid protocol line is not evidence of truncation when its line
-    // terminator arrived. Retrying here could duplicate subagent side effects.
     expect(looksLikeTruncatedStreamJson(`${initLine}\nplain-text-log\n`)).toBe(
       false,
     );
@@ -157,8 +218,6 @@ function freshState(): ExecutionState {
 
 describe("result envelope parsing", () => {
   test("reads the error text of a Cloud-routed failure from `error`, not `result`", () => {
-    // Cloud sends emit `{ result: null, error: "<text>" }`; reading `result`
-    // turned every such failure into "Unknown error".
     const state = freshState();
     processStreamEvent(
       JSON.stringify({
@@ -311,7 +370,6 @@ describe("task progress log", () => {
         tool_return: "a.txt\nls: b: No such file",
       });
       text("m2", "Done.");
-      // The last message is written when the child's stdout closes.
       flushPendingProgressText(state, "subagent-1");
 
       expect(readFileSync(outputFile, "utf8")).toBe(

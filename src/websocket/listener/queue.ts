@@ -3,7 +3,7 @@ import {
   type AttributedMessageCreate,
   withMessageAttribution,
 } from "@/agent/message-attribution";
-import { getTask } from "@/cron/cron-file";
+import { listTasks } from "@/cron/cron-store";
 import { safeAppendCronRunLogForTask } from "@/cron/run-log";
 import type {
   DequeuedBatch,
@@ -16,19 +16,27 @@ import {
   getStoredClientPreferences,
   normalizeClientPreferences,
 } from "@/tools/client-preferences";
+import type { QueueRemovalTransition } from "@/types/queue-update-protocol";
 import { debugWarn } from "@/utils/debug";
 import { getListenerBlockedReason } from "@/websocket/helpers/listener-queue-adapter";
+import {
+  markQueuedInputDispositionsStarted,
+  ordinaryInputIdentity,
+} from "@/websocket/listener/input-disposition";
+import { dispositionKey } from "@/websocket/listener/input-disposition-schema";
+import type { JournalInputLedger } from "@/websocket/listener/state/journal-input-ledger";
 import {
   getOrCreateProcessTransport,
   getSubscribedListenerConnections,
 } from "./connection";
-import { getInboundImageFailureMode } from "./image-policy";
+import { getInboundImageFailureMode, hasImageContent } from "./image-policy";
 import { getInboundClientMessageIds } from "./inbound-queue";
+import { runDetachedListenerTask } from "./listener-task";
 import {
   emitDequeuedUserMessage,
   emitLoopStatusUpdate,
-  emitQueueUpdate,
 } from "./protocol-outbound";
+import { emitQueueUpdate } from "./queue-update-outbound";
 import {
   emitListenerStatus,
   evictConversationRuntimeIfIdle,
@@ -45,6 +53,29 @@ import type {
   StartListenerOptions,
 } from "./types";
 
+export function itemIdentities(
+  runtime: ConversationRuntime,
+  items: readonly QueueItem[],
+) {
+  return items.flatMap((item) => {
+    const identities = runtime.queuedMessagesByItemId.get(
+      item.id,
+    )?.durableInputIdentities;
+    if (identities?.length) return [...identities];
+    const fallback = ordinaryInputIdentity(item.clientMessageId);
+    return fallback ? [fallback] : [];
+  });
+}
+export function queueRemovalTransition(
+  item: QueueItem,
+  disposition: QueueRemovalTransition["disposition"],
+): QueueRemovalTransition {
+  return {
+    client_message_id: item.clientMessageId ?? `cm-${item.id}`,
+    disposition,
+    source: item.source,
+  };
+}
 export function getQueueItemScope(item?: QueueItem | null): {
   agent_id?: string;
   conversation_id?: string;
@@ -82,9 +113,6 @@ function hasSameQueueScope(a: QueueItem, b: QueueItem): boolean {
 }
 
 function getBatchActingUserId(items: QueueItem[]): string | null | undefined {
-  // The latest ordinary user message owns a coalesced continuation request.
-  // This deliberately returns undefined for an unattributed latest user so it
-  // clears, rather than inherits, the actor from the turn being continued.
   const userMessages = items.filter((item) => item.kind === "message");
   if (userMessages.length > 0) return userMessages.at(-1)?.actingUserId;
 
@@ -102,25 +130,12 @@ function getBatchActingUserId(items: QueueItem[]): string | null | undefined {
 function buildQueuedTurnMessage(
   runtime: ConversationRuntime,
   batch: DequeuedBatch,
+  imageFailureMode: IncomingMessage["imageFailureMode"],
 ): IncomingMessage | null {
   let template: IncomingMessage | undefined;
   const messages: IncomingMessage["messages"] = [];
   const durableInputIdentities: InputIdentity[] = [];
   const terminalConsumerIds = new Set<string>();
-  // Every item in the batch must agree on the originator super run for the
-  // merged turn to stay attributed — including cron prompts, task
-  // notifications, and mod continuations, which vote unattributed so
-  // process-owned work can never ride a client message's originator token.
-  // A mixed batch (or one with an unattributed member) runs unattributed
-  // rather than borrowing another run's originator — the same fail-safe as
-  // a mixed acting-user batch.
-  //
-  // The vote is on (super run id, token presence) together, not the id
-  // alone: a token-bearing and a tokenless delivery for the SAME run are
-  // different authority states (the tokenless one is a stale pre-mint frame
-  // whose accept cleared the run's held token). Merging them as "same id"
-  // would let the stale member's work borrow the fresh member's token, so
-  // they vote distinct and the batch runs unattributed.
   const messageOriginatorIds: Array<string | undefined> = [];
   const originatorVotes: Array<string | null> = [];
   for (const item of batch.items) {
@@ -153,8 +168,6 @@ function buildQueuedTurnMessage(
         ),
       );
     } else if (item.kind === "message") {
-      // No stored inbound payload: this message has no originator delivery,
-      // so it votes unattributed in the batch's originator resolution.
       messageOriginatorIds.push(undefined);
       originatorVotes.push(null);
       messages.push(
@@ -164,7 +177,6 @@ function buildQueuedTurnMessage(
         ),
       );
     } else {
-      // Not a client message: no originator delivery, votes unattributed.
       messageOriginatorIds.push(undefined);
       originatorVotes.push(null);
       messages.push({
@@ -190,25 +202,25 @@ function buildQueuedTurnMessage(
       ? ([...distinctOriginatorVotes][0]?.split("|")[0] ?? undefined)
       : undefined;
   if (distinctOriginatorVotes.size > 1) {
-    // The merged turn is unattributed, so constituent runs' held tokens can
-    // never be legitimately used here — and their inputs are consumed by
-    // this merge, so no later turn will use them either. Retire them now
-    // rather than leaking them until session teardown.
     for (const id of messageOriginatorIds) {
-      retireMcpOriginatorTokenOnMixedMerge(id);
+      runDetachedListenerTask("retire_mcp_originator_on_mixed_merge", () =>
+        retireMcpOriginatorTokenOnMixedMerge(id),
+      );
     }
   }
-  // A batch with no client message (cron prompts, task notifications, mod
-  // continuations) has no client waiting on its output, so its turn must not
-  // block on a subscribed delivery owner after tool execution (see #4925).
+  const cronOccurrenceIds = batch.items.flatMap((item) =>
+    item.kind === "cron_prompt" && item.cronOccurrenceId
+      ? [item.cronOccurrenceId]
+      : [],
+  );
   const processOwnedTurn = !batch.items.some((item) => item.kind === "message");
   return {
     type: "message",
     agentId: scopeItem?.agentId ?? runtime.agentId ?? undefined,
     conversationId: scopeItem?.conversationId ?? runtime.conversationId,
     ...template,
-    // Overrides any id the template carried in: only an originator-unanimous
-    // batch keeps one; mixed or unknown batches are explicitly unattributed.
+    ...(cronOccurrenceIds.length ? { cronOccurrenceIds } : {}),
+    imageFailureMode,
     mcpOriginatorSuperRunId,
     ...(processOwnedTurn ? { processOwnedTurn: true } : {}),
     actingUserId: batchActingUserId ?? undefined,
@@ -243,7 +255,6 @@ function getDequeuedClientMessageIds(
         : []) {
       clientMessageIds.add(clientMessageId);
     }
-    // A background-work notification continues the send that started it.
     if (item.kind === "task_notification") {
       for (const clientMessageId of item.clientMessageIds ?? []) {
         clientMessageIds.add(clientMessageId);
@@ -257,10 +268,10 @@ export function shouldQueueInboundMessage(parsed: IncomingMessage): boolean {
   return parsed.messages.some((payload) => "content" in payload);
 }
 
-export function consumeQueuedTurn(runtime: ConversationRuntime): {
-  dequeuedBatch: DequeuedBatch;
-  queuedTurn: IncomingMessage;
-} | null {
+function selectQueuedItems(
+  runtime: ConversationRuntime,
+  options?: { continuation?: boolean },
+) {
   const queuedItems = runtime.queueRuntime.peekReady();
   const firstQueuedItem = queuedItems[0];
   if (!firstQueuedItem) {
@@ -279,6 +290,9 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
   );
   const isNoCoalesce = (candidate: (typeof queuedItems)[number]): boolean =>
     candidate.kind === "message" && candidate.noCoalesce === true;
+  if (options?.continuation && isNoCoalesce(firstQueuedItem)) {
+    return null;
+  }
   for (const item of queuedItems) {
     if (!hasSameQueueScope(firstQueuedItem, item)) {
       break;
@@ -288,7 +302,6 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
       const preferences = JSON.stringify(
         normalizeClientPreferences(incoming.clientPreferences),
       );
-      // A changed selection starts a new turn; identical UI snapshots can steer it.
       if (
         preferences !== batchPreferences &&
         (queueLen > 0 || runtime.turnLifecycle.kind !== "idle")
@@ -296,8 +309,6 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
         break;
       batchPreferences = preferences;
     }
-    // noCoalesce items run as single-item batches: one never joins an
-    // existing batch, and nothing joins a batch it started.
     if (queueLen > 0 && (isNoCoalesce(item) || isNoCoalesce(firstQueuedItem))) {
       break;
     }
@@ -314,16 +325,22 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
         break;
       }
       batchConnectionId ??= itemConnectionId;
-      const itemImageFailureMode = getInboundImageFailureMode(
-        runtime.queuedMessagesByItemId.get(item.id),
-      );
-      if (
-        batchImageFailureMode !== null &&
-        itemImageFailureMode !== batchImageFailureMode
-      ) {
-        break;
+      const hasImages = incoming
+        ? incoming.messages.some(
+            (message) =>
+              "content" in message && hasImageContent(message.content),
+          )
+        : hasImageContent(item.content);
+      if (hasImages) {
+        const itemImageFailureMode = getInboundImageFailureMode(incoming);
+        if (
+          batchImageFailureMode !== null &&
+          itemImageFailureMode !== batchImageFailureMode
+        ) {
+          break;
+        }
+        batchImageFailureMode = itemImageFailureMode;
       }
-      batchImageFailureMode = itemImageFailureMode;
     }
 
     queueLen += 1;
@@ -351,32 +368,55 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
     return null;
   }
 
-  const dequeuedBatch = runtime.queueRuntime.consumeItems(queueLen);
+  return {
+    items: queuedItems.slice(0, queueLen),
+    imageFailureMode: batchImageFailureMode ?? undefined,
+  };
+}
+
+type Selection = NonNullable<ReturnType<typeof selectQueuedItems>>;
+
+function consumeSelection(runtime: ConversationRuntime, selection: Selection) {
+  const dequeuedBatch = runtime.queueRuntime.consumeItems(
+    selection.items.length,
+  );
   if (!dequeuedBatch) {
     return null;
   }
 
-  for (const item of dequeuedBatch.items) {
-    if (item.kind !== "cron_prompt") continue;
-    try {
-      const task = getTask(item.cronTaskId);
-      if (task && task.agent_id === item.agentId) {
-        safeAppendCronRunLogForTask(task, {
-          status: "ok",
-          outcome: "delivered",
-          reason: "dequeued",
-          queueItemId: item.id,
-          conversationId: item.conversationId,
-          runAtMs: Date.now(),
-        });
-      }
-    } catch (error) {
-      debugWarn("Cron", "Error reading task for dequeued cron prompt:", error);
-    }
+  const cronItems = dequeuedBatch.items.filter(
+    (item) => item.kind === "cron_prompt",
+  );
+  if (cronItems.length) {
+    const runAtMs = Date.now();
+    void listTasks()
+      .then((tasks) => {
+        const byId = new Map(tasks.map((task) => [task.id, task]));
+        for (const item of cronItems) {
+          const task = byId.get(item.cronTaskId);
+          if (task && task.agent_id === item.agentId) {
+            void safeAppendCronRunLogForTask(task, {
+              status: "ok",
+              outcome: "delivered",
+              reason: "dequeued",
+              queueItemId: item.id,
+              conversationId: item.conversationId,
+              runAtMs,
+            });
+          }
+        }
+      })
+      .catch((error) =>
+        debugWarn("Cron", "Error reading dequeued cron tasks:", error),
+      );
   }
 
   const clientMessageIds = getDequeuedClientMessageIds(runtime, dequeuedBatch);
-  const queuedTurn = buildQueuedTurnMessage(runtime, dequeuedBatch);
+  const queuedTurn = buildQueuedTurnMessage(
+    runtime,
+    dequeuedBatch,
+    selection.imageFailureMode,
+  );
   if (!queuedTurn) {
     return null;
   }
@@ -398,6 +438,69 @@ export function consumeQueuedTurn(runtime: ConversationRuntime): {
   };
 }
 
+export function consumeQueuedTurn(
+  runtime: ConversationRuntime,
+  options?: { continuation?: boolean },
+) {
+  const selection = selectQueuedItems(runtime, options);
+  return selection ? consumeSelection(runtime, selection) : null;
+}
+
+const pendingDequeues = new WeakMap<JournalInputLedger, Set<string>>();
+
+export async function prepareCommittedQueuedTurn(
+  runtime: ConversationRuntime,
+  options?: { continuation?: boolean },
+) {
+  const journal = runtime.listener.acceptedInputDispositionLedger.journal;
+  if (!journal) throw new Error("Missing listener journal");
+  const selection = selectQueuedItems(runtime, options);
+  const pending = pendingDequeues.get(journal) ?? new Set<string>();
+  if (!selection || pending.has(runtime.key)) return () => null;
+  const lease = runtime.turnLifecycle.currentLease;
+  const identities = itemIdentities(runtime, selection.items);
+  if (!markQueuedInputDispositionsStarted(runtime, identities))
+    return () => null;
+  const claimed = new Map<string, number | undefined>();
+  for (const identity of identities) {
+    const key = dispositionKey(runtime.key, identity);
+    const entry =
+      runtime.listener.acceptedInputDispositionLedger.entries.get(key);
+    claimed.set(key, entry?.generation);
+  }
+  pendingDequeues.set(journal, pending);
+  pending.add(runtime.key);
+  const store = journal.store;
+  try {
+    await store.durable(store.scopeTicket(runtime.key));
+  } catch (error) {
+    pending.delete(runtime.key);
+    throw error;
+  }
+  let settled = false;
+  return (current = true) => {
+    if (settled) return null;
+    settled = true;
+    pending.delete(runtime.key);
+    if (
+      current &&
+      !runtime.listener.intentionallyClosed &&
+      !lease?.signal.aborted &&
+      runtime.listener.conversationRuntimes.get(runtime.key) === runtime &&
+      runtime.turnLifecycle.currentLease === lease &&
+      journal.ownsQueuedInputs(claimed)
+    ) {
+      const ready = runtime.queueRuntime.peekReady();
+      if (selection.items.every((item, i) => item === ready[i])) {
+        const batch = consumeSelection(runtime, selection);
+        if (batch) return batch;
+      }
+    }
+    journal.returnQueuedInputs(runtime.key, claimed);
+    return null;
+  };
+}
+
 function computeListenerQueueBlockedReason(
   runtime: ConversationRuntime,
 ): QueueBlockedReason | null {
@@ -413,17 +516,6 @@ function computeListenerQueueBlockedReason(
   );
 }
 
-/**
- * Turn-boundary status re-emit (LET-11174). Queue frames are emitted only on
- * change and loop frames only on transition, so one lost frame leaves
- * downstream status consumers stale until the next change happens to land.
- * Re-sending the full snapshot at turn end bounds any silent frame loss to a
- * single turn. It is not sent at dequeue: the turn owner publishes its loop
- * snapshot after acquiring the lease, and an idle loop sent before that would
- * read as a completed turn. Both frames coalesce as status-class snapshots on
- * the outbound wire, so an unchanged re-emit costs at most one extra frame
- * each.
- */
 function emitTurnBoundaryStatus(
   runtime: ConversationRuntime,
   socket: ListenerTransport,
@@ -467,9 +559,6 @@ function emitQueuePumpBoundary(operation: () => void): void {
   try {
     operation();
   } catch (error) {
-    // Queue ownership has already transferred. Outbound projection failures must
-    // not strand committed work, and restoring after a partial send could replay
-    // user-visible side effects.
     trackBoundaryError({
       errorType: "listener_queue_boundary_failed",
       error,
@@ -489,24 +578,14 @@ function resolveQueuePumpTransport(
     first.noCoalesce === true &&
     runtime.queuedMessagesByItemId.get(first.id)?.processOwnedTurn === true
   ) {
-    // An HTTP request owns this single-item turn's output through in-process
-    // observers. It needs neither an open socket nor a subscribed recipient.
-    // noCoalesce ensures this cannot also admit a WebSocket-owned message.
     return getOrCreateProcessTransport(runtime.listener);
   }
-  // A scheduled pump may outlive the socket that accepted its input. Route
-  // through the process transport once connections are tracked so a reconnect
-  // can replace the writer without replacing the queue's single pump.
   if (
     runtime.listener.connections.size > 0 ||
     runtime.listener.processTransport !== null
   ) {
     const transport = getOrCreateProcessTransport(runtime.listener);
     if (!isListenerTransportOpen(transport)) return null;
-    // ProcessRuntimeTransport.isOpen() only means *some* connection is open.
-    // Queued input for this scope must have a live recipient before dequeue;
-    // otherwise its user echo and status are silently dropped. Local channel
-    // listeners intentionally execute without a remote subscriber.
     const localConnection = [...runtime.listener.connections.values()].some(
       (connection) =>
         connection.initialized &&
@@ -514,8 +593,6 @@ function resolveQueuePumpTransport(
         connection.writer.kind === "local" &&
         isListenerTransportOpen(connection.writer),
     );
-    // Only client-sent input waits for a subscriber. Process-originated work
-    // (cron, task notifications) has no client waiting to receive its echo.
     const hasClientInput = runtime.queueRuntime
       .peekReady()
       .some((item) => item.source === "user");
@@ -531,7 +608,6 @@ function resolveQueuePumpTransport(
     }
     return transport;
   }
-  // Untracked test/legacy transports have no process connection to follow.
   return isListenerTransportOpen(socket) ? socket : null;
 }
 
@@ -558,8 +634,6 @@ async function drainQueuedMessages(
         return;
       }
 
-      // Do not consume a batch without a live delivery path. On reconnect,
-      // the next iteration picks up the replacement writer automatically.
       const turnTransport = resolveQueuePumpTransport(runtime, socket);
       if (!turnTransport) return;
 
@@ -570,15 +644,16 @@ async function drainQueuedMessages(
       }
 
       if (runtime.queueRuntime.readyLength === 0) {
-        // Only interrupt-parked user messages remain: report it once and wait
-        // for resume_queue or the next inbound message.
         if (runtime.queueRuntime.length > 0) {
           runtime.queueRuntime.tryDequeue("paused_by_user");
         }
         return;
       }
 
-      const consumedQueuedTurn = consumeQueuedTurn(runtime);
+      const consumedQueuedTurn = runtime.listener.acceptedInputDispositionLedger
+        ?.journal
+        ? (await prepareCommittedQueuedTurn(runtime))()
+        : consumeQueuedTurn(runtime);
       if (!consumedQueuedTurn) {
         return;
       }
@@ -592,9 +667,6 @@ async function drainQueuedMessages(
           dequeuedBatch,
         ),
       );
-      // Dequeue does not acquire the turn lease. Publishing the idle loop
-      // here, after the user echo, would falsely signal a completed turn.
-      // The turn owner publishes its loop snapshot after acquiring the lease.
       emitQueuePumpBoundary(() =>
         emitQueueUpdate(turnTransport, runtime, {
           agent_id: runtime.agentId,
@@ -614,15 +686,20 @@ async function drainQueuedMessages(
         try {
           opts.onStatusChange?.(preTurnStatus, opts.connectionId);
         } catch (error) {
-          // The item is already dequeued and its stable ID is committed. A host
-          // callback must not strand accepted work that a retry will deduplicate.
           reportQueueStatusCallbackError(error);
         }
       }
-      await processQueuedTurn(queuedTurn, dequeuedBatch);
+      const release =
+        queuedTurn.cronOccurrenceIds &&
+        runtime.listener.cronOccurrences?.afterDispatch(
+          queuedTurn.cronOccurrenceIds,
+        );
+      try {
+        await processQueuedTurn(queuedTurn, dequeuedBatch);
+      } finally {
+        release?.();
+      }
       emitQueueListenerStatus(runtime, opts);
-      // Turn end boundary: repair any queue/loop frame the turn's own
-      // change-driven emissions failed to deliver.
       const endTransport = resolveQueuePumpTransport(runtime, socket);
       if (endTransport) {
         emitQueuePumpBoundary(() =>

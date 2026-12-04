@@ -1,13 +1,16 @@
-/**
- * Input-frame routing: acknowledgement, the pre-commit originator admission
- * gate, teleport-continue admission, approval responses, queue/dispatch, and
- * the durable input ledger. Split out of message-router.ts so both modules
- * stay under the source-file size limit; the router itself only dispatches.
- */
-
 import type { ApprovalCreate } from "@letta-ai/letta-client/resources/agents/messages";
 import { gateMcpOriginatorDeliveryAdmission } from "@/agent/mcp-originator-tokens";
 import type { InputCommand } from "@/types/protocol_v2";
+import { scheduleDurableQueueRestore } from "@/websocket/listener/conversation-runtime";
+import {
+  getActiveRuntime,
+  getConversationRuntimeKey,
+} from "@/websocket/listener/runtime";
+import {
+  afterInputCommit,
+  inputConnectionGuard,
+  serializeInputAdmission,
+} from "@/websocket/listener/state/input-output";
 import {
   createIncomingMessage,
   dispatchInboundMessageWhenReady,
@@ -18,24 +21,24 @@ import {
 } from "./inbound-queue";
 import {
   acknowledgeAdmissionDuplicate,
-  acknowledgeIfAlreadyAdmitted,
   acknowledgeInputFrame,
   type InputAckArgs,
   type InputAckExtras,
   MCP_ORIGINATOR_DENIED_PERMANENT_ABORT_REASON,
 } from "./input-ack";
 import {
-  commitInputDisposition,
+  commitAdmittedInput,
   forgetQueuedInputDisposition,
+  getInputDisposition,
   ordinaryInputIdentity,
-  reserveInputDisposition,
+  reserveAdmittedInput,
 } from "./input-disposition";
 import { rollbackInputDisposition } from "./input-disposition-rollback";
 import type { MessageRouterParams } from "./message-router-types";
 import { logV2Command } from "./protocol-logging";
 import { scheduleQueuePump, shouldQueueInboundMessage } from "./queue";
+import { holdQueuedInputHandoff } from "./queued-input-handoff";
 import { emitLoopErrorNotice } from "./recoverable-notices";
-import { getActiveRuntime } from "./runtime";
 import { validateResponseFormat } from "./structured-output";
 import { isRuntimeTeleportPending } from "./teleport";
 import { admitTeleportContinueInput } from "./teleport-continue-input";
@@ -57,13 +60,53 @@ export interface InputFrameRouterDeps
   > {
   connectionId: ListenerConnectionId;
   parsed: InputCommand;
+  frameBytes: number;
   processIncomingMessage: NonNullable<
     MessageRouterParams["processIncomingMessage"]
   >;
 }
 
-export async function routeInputFrame(
+const admissions = new WeakMap<
+  InputFrameRouterDeps["runtime"],
+  Map<string, Promise<void>>
+>();
+
+export function routeInputFrame(deps: InputFrameRouterDeps): Promise<void> {
+  const { runtime, parsed, connectionId } = deps;
+  const scope = getConversationRuntimeKey(
+    parsed.runtime.agent_id,
+    parsed.runtime.conversation_id,
+  );
+  const current = inputConnectionGuard(runtime, connectionId);
+  const admit = () =>
+    current() ? admitInputFrame(deps, scope, current) : Promise.resolve();
+  if (runtime.acceptedInputDispositionLedger?.journal)
+    return parsed.payload.kind === "create_message"
+      ? serializeInputAdmission(runtime, scope, deps.frameBytes, admit)
+      : admit();
+
+  let scopes = admissions.get(runtime);
+  if (!scopes) {
+    if (!parsed.super_run_id) return admit();
+    scopes = new Map();
+    admissions.set(runtime, scopes);
+  }
+  const previous = scopes.get(scope);
+  if (!previous && !parsed.super_run_id) return admit();
+  const result = previous ? previous.then(admit, admit) : admit();
+  scopes.set(scope, result);
+  return result.finally(() => {
+    if (scopes.get(scope) === result) {
+      scopes.delete(scope);
+      if (!scopes.size) admissions.delete(runtime);
+    }
+  });
+}
+
+async function admitInputFrame(
   deps: InputFrameRouterDeps,
+  key: string,
+  current: () => boolean,
 ): Promise<void> {
   const {
     runtime,
@@ -80,15 +123,12 @@ export async function routeInputFrame(
     trackListenerError,
     processIncomingMessage,
   } = deps;
-  // Frame-scoped gate extras: set by gateInputOriginatorAdmission below so
-  // every later ack for this frame inherits the gate's verdict (pre-gated
-  // install or the non-retryable abort reason) instead of re-deciding.
   let ackExtras: InputAckExtras | undefined;
-  // Binds the socket and frame; ack arguments pass through verbatim, with
-  // the gate extras appended positionally (never spread: optional tuple
-  // holes would shift the trailing extras into the wrong slot).
-  const acknowledgeInput = (...args: InputAckArgs): void =>
-    acknowledgeInputFrame(
+  const gate = (send: () => void) =>
+    afterInputCommit(runtime, key, send, current);
+  const acknowledgeInput = (...args: InputAckArgs): void | Promise<void> => {
+    if (runtime.acceptedInputDispositionLedger?.journal?.store.failed) return;
+    return acknowledgeInputFrame(
       safeSocketSend,
       socket,
       parsed,
@@ -97,54 +137,44 @@ export async function routeInputFrame(
       args[2],
       args[3],
       args[4],
-      ackExtras,
+      { ...ackExtras, gate },
     );
-  const ackTransport = { safeSocketSend, socket, frame: parsed };
+  };
+  const ackTransport = { safeSocketSend, socket, frame: parsed, gate };
   if (runtime !== getActiveRuntime() || runtime.intentionallyClosed) {
     logV2Command(opts, "Dropping input: runtime mismatch or closed");
     acknowledgeInput(false, "Runtime is no longer active");
     return;
   }
-  // Pre-commit originator admission gate (evil-shub round-8 P1; the SINGLE
-  // admission decision as of round-9 P1): a delivery denied by the durable
-  // authority must never commit, enqueue, or start work — the ack-time
-  // recordMcpOriginatorDelivery used to be the ONLY gate, and it ran after
-  // the durable commit. "denied_retryable" (degraded store / failed
-  // transaction) returns with NO ack so Cloud redelivers and retries the
-  // whole admission; "denied_permanent" (stale/retired/malformed) rejects
-  // the frame — redelivering identical bytes would loop forever. On admit,
-  // the parsed delivery is captured for the ack path, which installs the
-  // volatile half only: no second admission transaction after commit, so a
-  // retirement landing in the gate→ack gap cannot flip committed work to
-  // denied (it is fenced at use time by the authority recheck instead).
-  const gateInputOriginatorAdmission = (): boolean => {
-    const gate = gateMcpOriginatorDeliveryAdmission(parsed);
-    if (gate.verdict === "denied_retryable") {
+  const gateInputOriginatorAdmission = async (): Promise<boolean> => {
+    const verdict = await gateMcpOriginatorDeliveryAdmission(parsed);
+    if (
+      runtime !== getActiveRuntime() ||
+      runtime.intentionallyClosed ||
+      !current()
+    )
+      return false;
+    if (verdict.verdict === "denied_retryable") {
       console.error(
         "[message-router] originator admission is retryable-denied; leaving the input uncommitted and unacked so Cloud redelivers",
       );
       return false;
     }
-    if (gate.verdict === "denied_permanent") {
-      // Mark the rejection non-retryable on the wire (evil-shub round-9 P2):
-      // without an abortReason, Cloud treats an accepted:false ack as
-      // retryable and remint/redelivers bytes that can never be admitted.
-      ackExtras = {
-        abortReason: MCP_ORIGINATOR_DENIED_PERMANENT_ABORT_REASON,
-      };
-      console.error(
-        "[message-router] originator admission is permanently denied; rejecting the input without committing work",
-      );
-      acknowledgeInput(
-        false,
-        "Originator authority for this input was permanently rejected",
-      );
-      return false;
-    }
-    // Admitted (or unstamped): the ack installs exactly this delivery with
-    // no re-admission; `null` records that the gate ran for an unstamped
-    // frame so the ack skips the legacy record path too.
-    ackExtras = { preGated: gate.delivery ?? null };
+    ackExtras =
+      verdict.verdict === "denied_permanent"
+        ? { abortReason: MCP_ORIGINATOR_DENIED_PERMANENT_ABORT_REASON }
+        : { preGated: verdict.delivery ?? null };
+    return true;
+  };
+  const rejectPermanentlyDeniedInput = (): boolean => {
+    if (!ackExtras?.abortReason) return false;
+    console.error(
+      "[message-router] originator admission is permanently denied; rejecting the input without committing work",
+    );
+    acknowledgeInput(
+      false,
+      "Originator authority for this input was permanently rejected",
+    );
     return true;
   };
   if (parsed.payload.kind === "teleport_continue") {
@@ -153,10 +183,13 @@ export async function routeInputFrame(
       acknowledgeInput(false, "Teleport requires an agent-backed runtime");
       return;
     }
-    if (!gateInputOriginatorAdmission()) {
+    if (
+      parsed.super_run_id &&
+      (!(await gateInputOriginatorAdmission()) ||
+        rejectPermanentlyDeniedInput())
+    )
       return;
-    }
-    admitTeleportContinueInput({
+    await admitTeleportContinueInput({
       listener: runtime,
       scopedRuntime: getOrCreateScopedRuntime(
         runtime,
@@ -176,6 +209,7 @@ export async function routeInputFrame(
     return;
   }
   if (parsed.payload.kind === "approval_response") {
+    if (parsed.super_run_id && !(await gateInputOriginatorAdmission())) return;
     const handled = await handleApprovalResponseInput(runtime, {
       runtime: parsed.runtime,
       response: parsed.payload,
@@ -187,7 +221,7 @@ export async function routeInputFrame(
       },
       processQueuedTurn,
     });
-    acknowledgeInput(
+    await acknowledgeInput(
       handled,
       handled ? undefined : "Approval request is no longer pending",
     );
@@ -268,29 +302,42 @@ export async function routeInputFrame(
     const identity = ordinaryInputIdentity(
       getInboundClientMessageId(stampedIncoming),
     );
-    if (acknowledgeIfAlreadyAdmitted(ackTransport, scopedRuntime, identity)) {
-      return;
-    }
-    if (
+    const disposition = () => getInputDisposition(scopedRuntime, identity);
+    const switching = () =>
       isRuntimeTeleportPending(
         runtime,
         scopedRuntime.agentId,
         scopedRuntime.conversationId,
-      )
-    ) {
+      );
+    if (switching() && !disposition()) {
       acknowledgeInput(false, "Conversation is switching computers");
       return;
     }
-    if (!gateInputOriginatorAdmission()) {
+    if (parsed.super_run_id && !(await gateInputOriginatorAdmission())) return;
+    const existing = disposition();
+    if (existing) {
+      await acknowledgeAdmissionDuplicate(
+        ackTransport,
+        scopedRuntime,
+        identity,
+        existing,
+        ackExtras,
+      );
       return;
     }
-    const admission = reserveInputDisposition(scopedRuntime, identity);
+    if (rejectPermanentlyDeniedInput()) return;
+    if (switching()) {
+      acknowledgeInput(false, "Conversation is switching computers");
+      return;
+    }
+    const admission = reserveAdmittedInput(scopedRuntime, identity);
     if (admission.kind === "duplicate") {
-      acknowledgeAdmissionDuplicate(
+      await acknowledgeAdmissionDuplicate(
         ackTransport,
         scopedRuntime,
         identity,
         admission.disposition,
+        ackExtras,
       );
       return;
     }
@@ -306,16 +353,30 @@ export async function routeInputFrame(
     const durableIncoming = identity
       ? { ...stampedIncoming, durableInputIdentities: [identity] }
       : stampedIncoming;
+    const releaseHandoff = holdQueuedInputHandoff(scopedRuntime, reservation);
     try {
-      const committed = commitInputDisposition(
-        scopedRuntime,
-        reservation,
-        "queued",
-        {
-          incoming: durableIncoming,
-          actingUserId: parsed.runtime.acting_user_id,
-        },
-      );
+      let committed: boolean;
+      try {
+        const pending = commitAdmittedInput(
+          scopedRuntime,
+          reservation,
+          "queued",
+          {
+            incoming: durableIncoming,
+            actingUserId: parsed.runtime.acting_user_id,
+          },
+        );
+        committed = typeof pending === "boolean" ? pending : await pending;
+      } finally {
+        releaseHandoff();
+      }
+      if (committed && runtime.acceptedInputDispositionLedger?.journal) {
+        if (runtime.intentionallyClosed) return;
+        if (!current()) {
+          scheduleDurableQueueRestore(runtime, false);
+          return;
+        }
+      }
       let enqueued = false;
       try {
         enqueued =
@@ -333,11 +394,22 @@ export async function routeInputFrame(
       if (durablyAccepted) {
         scheduleQueuePump(scopedRuntime, socket, opts, processQueuedTurn);
       } else if (committed) {
-        forgetQueuedInputDisposition(scopedRuntime, identity);
+        const forgotten = forgetQueuedInputDisposition(scopedRuntime, identity);
+        if (runtime.acceptedInputDispositionLedger?.journal) {
+          if (!forgotten) scheduleDurableQueueRestore(runtime, false);
+          await gate(() =>
+            acknowledgeInput(
+              !forgotten,
+              forgotten ? "Input was rejected by the queue" : undefined,
+              forgotten ? undefined : "queued",
+            ),
+          );
+          return;
+        }
       } else {
         rollbackInputDisposition(scopedRuntime, reservation);
       }
-      acknowledgeInput(
+      await acknowledgeInput(
         durablyAccepted,
         durablyAccepted
           ? undefined
@@ -351,9 +423,11 @@ export async function routeInputFrame(
     return;
   }
 
-  if (!gateInputOriginatorAdmission()) {
+  if (
+    parsed.super_run_id &&
+    (!(await gateInputOriginatorAdmission()) || rejectPermanentlyDeniedInput())
+  )
     return;
-  }
   dispatchNonContentMessage(incoming);
   return;
 }

@@ -1,35 +1,50 @@
-/**
- * Side-channel registry for skill content injection.
- *
- * When the Skill tool reads a SKILL.md file, it queues the content here.
- * The harness (App.tsx / headless.ts) consumes the queue after tool execution
- * and injects the content as a user message part alongside the tool result.
- *
- * This pattern matches toolImageRegistry.ts - tools return strings only,
- * rich content is queued and injected at the harness level.
- */
-
 interface QueuedSkillContent {
   toolCallId: string;
   content: string;
 }
 
-let queuedContent: QueuedSkillContent[] = [];
-
-/**
- * Queue skill content for injection by the harness.
- * Called by the Skill tool handler after reading SKILL.md.
- */
-export function queueSkillContent(toolCallId: string, content: string): void {
-  queuedContent.push({ toolCallId, content });
+export interface SkillContentScope {
+  agentId?: string | null;
+  conversationId?: string | null;
 }
 
-/**
- * Consume all queued skill content.
- * Returns the queue and clears it. Order is preserved (push order = execution order).
- */
-export function consumeQueuedSkillContent(): QueuedSkillContent[] {
-  const consumed = queuedContent;
-  queuedContent = [];
+const queuedContentByScope = new Map<string, QueuedSkillContent[]>();
+
+function scopeKey(scope: SkillContentScope | undefined): string {
+  return JSON.stringify([
+    scope?.agentId ?? null,
+    scope?.conversationId ?? null,
+  ]);
+}
+
+export function queueSkillContent(
+  toolCallId: string,
+  content: string,
+  scope?: SkillContentScope,
+): void {
+  const key = scopeKey(scope);
+  const queue = queuedContentByScope.get(key);
+  if (queue) {
+    queue.push({ toolCallId, content });
+  } else {
+    queuedContentByScope.set(key, [{ toolCallId, content }]);
+  }
+}
+
+export function consumeQueuedSkillContent(
+  scope?: SkillContentScope,
+): QueuedSkillContent[] {
+  if (!scope) {
+    const consumed = [...queuedContentByScope.values()].flat();
+    queuedContentByScope.clear();
+    return consumed;
+  }
+  const keys = [scopeKey(undefined), scopeKey(scope)];
+  const consumed = [...new Set(keys)].flatMap(
+    (key) => queuedContentByScope.get(key) ?? [],
+  );
+  for (const key of keys) {
+    queuedContentByScope.delete(key);
+  }
   return consumed;
 }

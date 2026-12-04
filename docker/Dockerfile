@@ -1,4 +1,3 @@
-# Use the upstream pull-through mirror and the patched Node runtime in both stages.
 ARG NODE_IMAGE=mirror.gcr.io/library/node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
 ARG BUN_BUILDER_IMAGE=oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4
 ARG PYTHON_BUILDER_IMAGE=public.ecr.aws/docker/library/python:3.11-slim-bookworm@sha256:0a310eeecf4e1f5a0743f9a6520c90c88d089c903ca5fd283f501e3a805f5f89
@@ -68,11 +67,14 @@ RUN bun x --bun @biomejs/biome@2.2.5 check \
       src/backend/message-search.ts \
       src/backend/local/runtime-config.ts \
       src/backend/local/transcript-search*.ts \
+      src/cli/subcommands/messages.ts \
+      src/cli/subcommands/messages-search-exit.test.ts \
     && python3 -m py_compile src/backend/local/transcript-search-jieba.py \
     && sh -n docker/build-local-feature-image.sh
 RUN bun test \
       src/backend/message-search.test.ts \
       src/backend/local/transcript-search*.test.ts \
+      src/cli/subcommands/messages-search-exit.test.ts \
       --timeout 120000
 RUN set -eux; \
     bun run build; \
@@ -87,7 +89,7 @@ RUN set -eux; \
 
 FROM ${NODE_IMAGE}
 
-ARG LETTA_CODE_VERSION=0.34.61
+ARG LETTA_CODE_VERSION=0.34.89
 ARG LETTA_SOURCE_COMMIT
 
 ENV DISABLE_AUTOUPDATER=1
@@ -104,9 +106,6 @@ LABEL org.opencontainers.image.title="Letta Code with local transcript search" \
 COPY --from=source-builder /tmp/letta-code.tgz /tmp/letta-code.tgz
 COPY --from=jieba-builder /install/ /usr/local/
 
-# Letta Code can execute tools and skills inside this image. Keep the common
-# runtimes available while leaving project-specific dependencies to downstream
-# images and mounted workspaces.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \

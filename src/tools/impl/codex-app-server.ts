@@ -1,10 +1,17 @@
-import { createInterface } from "node:readline";
-import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { SubagentResult } from "@/agent/subagents";
+import type { SubagentLifecycle } from "@/agent/subagents/lifecycle";
 import { spawnManagedWorkloadProcess } from "@/agent/subagents/subagent-process";
-import { confirmProcessExit } from "@/utils/confirm-process-exit";
 import { withNativeCliPath } from "@/utils/native-cli-env";
+import {
+  cloudToolsConfigArgs,
+  discoverCloudToolsConfig,
+} from "./cloud-tools-config";
+import {
+  CodexAppServerClient,
+  type CodexAppServerTransport,
+  type JsonRpcMessage,
+} from "./codex-app-server-client";
 import {
   asRecord,
   CAPACITY_RETRY_DELAYS_MS,
@@ -12,17 +19,26 @@ import {
   codexReasoningText,
   describeCodexToolItem,
   describeCodexToolResult,
+  errorMessage,
   isCapacityError,
   readString,
   TOOL_ITEM_TYPES,
+  textInput,
+  turnFailureCode,
   turnFailureMessage,
   turnReport,
 } from "./codex-app-server-payloads";
-import { traceCodexLaunch } from "./external-llm-trace-launch";
 import {
-  type ExternalTraceContext,
-  updateExternalTraceTask,
-} from "./external-llm-trace-session";
+  waitForRejectedCodexSteer,
+  withCodexSteerReceipt,
+  withSessionLock,
+} from "./codex-steer-receipt";
+import {
+  CodexTurnLifecycle,
+  type CodexTurnLifecycleOptions,
+} from "./codex-turn-lifecycle";
+import { traceCodexLaunch } from "./external-llm-trace-launch";
+import { updateExternalTraceTask } from "./external-llm-trace-session";
 import {
   type ExternalTextListener,
   type ExternalToolCallListener,
@@ -30,36 +46,15 @@ import {
   emitProgress,
 } from "./external-tool-call";
 
-declare const LETTA_VERSION: string | undefined;
-
-interface JsonRpcMessage {
-  id?: number;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { code?: number; message?: string; data?: unknown };
-}
-export interface CodexAppServerTransport {
-  stdout: Readable;
-  stderr?: Readable;
-  stdin: Writable;
-  kill?: () => void;
-  exited?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-}
-interface PendingRequest {
-  resolve: (value: Record<string, unknown>) => void;
-  reject: (error: Error) => void;
-}
-
 interface TurnOutcome {
   result: SubagentResult;
   capacityFailure: boolean;
   ranTool: boolean;
   steered: boolean;
 }
-
 interface TurnWaiter {
   turnId: string;
+  execution: CodexTurnLifecycle;
   resolve: (value: TurnOutcome) => void;
   startedAt: number;
   model?: string;
@@ -69,23 +64,13 @@ interface TurnWaiter {
   onText?: ExternalTextListener;
   onToolResult?: ExternalWorkerListeners["onToolResult"];
   onReasoning?: ExternalWorkerListeners["onReasoning"];
-  /** Text already reported to `onText`, shared across capacity retries. */
   reportedText: ReportedText;
-  /** Texts reported by earlier attempts of this prompt; not re-reported. */
   textFromEarlierAttempts: ReadonlySet<string>;
-  /** A tool-like item started, so replaying the prompt could repeat side effects. */
   ranTool: boolean;
-  /** Steered input went into this turn and would be lost by a replay. */
   steered: boolean;
-  /** Final (non-retrying) `error` notifications for this turn. */
   errors: Array<Record<string, unknown>>;
 }
 
-/**
- * A capacity retry replays the prompt as a new turn with new item IDs, so
- * text is also deduplicated by content to keep `onText` from repeating
- * a message an earlier attempt already reported.
- */
 interface ReportedText {
   itemIds: Set<string>;
   texts: Set<string>;
@@ -97,6 +82,9 @@ interface CodexSession {
   cwd: string;
   parentAgentId: string;
   model?: string;
+  execution?: CodexTurnLifecycle;
+  stopRequested?: boolean;
+  finishedTurns: Set<string>;
   activeTurnId?: string;
   activeWaiter?: TurnWaiter;
   startLock: Promise<void>;
@@ -107,19 +95,17 @@ interface CodexSession {
 }
 
 export interface CodexTurnOptions
-  extends Pick<ExternalWorkerListeners, "onToolResult" | "onReasoning"> {
-  traceContext?: ExternalTraceContext;
+  extends CodexTurnLifecycleOptions,
+    Pick<ExternalWorkerListeners, "onToolResult" | "onReasoning"> {
   prompt: string;
-  parentAgentId: string;
   cwd: string;
-  model?: string;
+  skillRoots?: string[];
+  reasoningEffort?: string;
   mcpReminder?: string;
   signal?: AbortSignal;
   resumeThreadId?: string;
   onStarted?: (threadId: string, turnId: string) => void;
-  /** Called once per tool-like thread item (command, patch, MCP, search). */
   onToolCall?: ExternalToolCallListener;
-  /** Called once per completed `agentMessage` item with non-empty text. */
   onText?: ExternalTextListener;
   beforeStart?: (threadId: string) => Promise<void>;
 }
@@ -128,12 +114,13 @@ export interface CodexTurnHandle {
   threadId: string;
   turnId: string;
   completion: Promise<SubagentResult>;
-  /** Interrupt the current attempt and stop capacity retries. */
   interrupt: () => Promise<void>;
 }
 
 export interface CodexMessageReceipt {
-  mode: "steered" | "new_turn";
+  mode: "steered" | "new_turn" | "continued";
+  lifecycle?: SubagentLifecycle;
+  queued?: boolean;
   threadId: string;
   turnId: string;
   completion?: Promise<SubagentResult>;
@@ -147,14 +134,12 @@ export interface CodexAppServerDependencies {
   }) => CodexAppServerTransport;
   env?: NodeJS.ProcessEnv;
   idleTimeoutMs?: number;
-  /** Backoff timer between capacity retries (injectable for tests). */
   sleep?: (ms: number) => Promise<unknown>;
 }
 
 const sessions = new Map<string, CodexSession>();
 const sessionCreations = new Map<string, Promise<CodexSession>>();
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
-/** Read the native catalog without creating a thread or starting a turn. */
 export async function listCodexModels(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -185,8 +170,6 @@ export async function listCodexModels(
     () => {},
     () => {},
   );
-  // A failed start (e.g. ENOENT) otherwise surfaces as EPIPE on the first
-  // stdin write, hiding the real cause.
   let startError: Error | undefined;
   running.process.once("error", (error: NodeJS.ErrnoException) => {
     startError =
@@ -224,13 +207,6 @@ export async function listCodexModels(
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function textInput(text: string): Array<{ type: "text"; text: string }> {
-  return [{ type: "text", text }];
-}
 function spawnTransport(options: {
   configArgs?: string[];
   cwd: string;
@@ -249,7 +225,6 @@ function spawnTransport(options: {
     stdin: child.stdin,
     stdout: child.stdout,
     stderr: child.stderr,
-    // On Windows the child may be cmd.exe wrapping codex.cmd; kill the tree.
     kill: () => controller.abort(),
     exited: completion.then((exit) => ({
       code: exit.exitCode,
@@ -257,128 +232,6 @@ function spawnTransport(options: {
     })),
   };
 }
-class CodexAppServerClient {
-  private readonly pending = new Map<number, PendingRequest>();
-  private nextRequestId = 1;
-  private stderr = "";
-  private closed = false;
-
-  constructor(
-    private readonly transport: CodexAppServerTransport,
-    private readonly onNotification: (message: JsonRpcMessage) => void,
-    private readonly onClose: (error: Error) => void,
-  ) {
-    const stdout = createInterface({ input: transport.stdout });
-    stdout.once("error", () => void this.close());
-    stdout.on("line", (line) => {
-      if (!line.trim()) return;
-      let message: JsonRpcMessage;
-      try {
-        message = JSON.parse(line) as JsonRpcMessage;
-      } catch {
-        return;
-      }
-      if (typeof message.id === "number") {
-        const pending = this.pending.get(message.id);
-        if (!pending) return;
-        this.pending.delete(message.id);
-        if (message.error) {
-          pending.reject(
-            new Error(message.error.message ?? "Codex request failed"),
-          );
-        } else {
-          pending.resolve(message.result ?? {});
-        }
-        return;
-      }
-      if (message.method) this.onNotification(message);
-    });
-    transport.stderr?.setEncoding("utf8");
-    transport.stderr?.on("data", (chunk: string) => {
-      this.stderr += chunk;
-    });
-    const close = () => void this.close();
-    transport.stdout.once("close", close);
-    transport.stdout.once("error", close);
-  }
-
-  async initialize(): Promise<void> {
-    await this.request("initialize", {
-      clientInfo: {
-        name: "letta-code",
-        version: typeof LETTA_VERSION === "undefined" ? "0" : LETTA_VERSION,
-      },
-      capabilities: null,
-    });
-    this.notify("initialized", {});
-  }
-
-  request(
-    method: string,
-    params: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
-    if (this.closed)
-      return Promise.reject(new Error("Codex app-server closed"));
-    const id = this.nextRequestId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.transport.stdin.write(
-        `${JSON.stringify({ id, method, params })}\n`,
-        (error) => {
-          if (!error) return;
-          this.pending.delete(id);
-          reject(error);
-        },
-      );
-    });
-  }
-
-  notify(method: string, params: Record<string, unknown>): void {
-    if (!this.closed) {
-      this.transport.stdin.write(`${JSON.stringify({ method, params })}\n`);
-    }
-  }
-
-  async stop(): Promise<void> {
-    if (!this.transport.exited)
-      throw new Error("Codex process exit cannot be confirmed");
-    this.transport.kill?.();
-    await confirmProcessExit(this.transport.exited, "Codex");
-    await this.close();
-  }
-
-  dispose(): void {
-    this.transport.kill?.();
-    void this.close();
-  }
-
-  private async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    let exitTimeout: ReturnType<typeof setTimeout> | undefined;
-    const exit = this.transport.exited
-      ? await Promise.race([
-          this.transport.exited,
-          new Promise<undefined>((resolve) => {
-            exitTimeout = setTimeout(() => resolve(undefined), 2_000);
-          }),
-        ]).finally(() => clearTimeout(exitTimeout))
-      : undefined;
-    const detail = this.stderr.trim().slice(-300);
-    const exitDetail = exit?.signal
-      ? ` (signal ${exit.signal}${exit.signal === "SIGKILL" || exit.signal === "SIGTERM" ? "; possibly out of memory" : ""})`
-      : exit?.code != null
-        ? ` (exit code ${exit.code}${exit.code === 143 ? "; possibly out of memory" : ""})`
-        : "";
-    const error = new Error(
-      `Codex app-server closed${exitDetail}${detail ? `: ${detail}` : ""}`,
-    );
-    for (const pending of this.pending.values()) pending.reject(error);
-    this.pending.clear();
-    this.onClose(error);
-  }
-}
-
 function failSession(session: CodexSession, error: Error): void {
   clearIdleSessionCleanup(session);
   if (sessions.get(session.threadId) === session)
@@ -386,7 +239,11 @@ function failSession(session: CodexSession, error: Error): void {
   const waiter = session.activeWaiter;
   session.activeTurnId = undefined;
   session.activeWaiter = undefined;
-  if (!waiter) return;
+  if (session.stopRequested) session.execution?.stop();
+  if (!waiter) {
+    session.execution?.fail(error);
+    return;
+  }
   waiter.resolve({
     result: {
       agentId: `codex_${session.threadId}`,
@@ -413,9 +270,7 @@ function recordToolItem(waiter: TurnWaiter, item: Record<string, unknown>) {
   waiter.seenToolCallIds.add(call.id);
   try {
     waiter.onToolCall(call);
-  } catch {
-    // Progress display must not break the turn.
-  }
+  } catch {}
 }
 
 function recordTextItem(waiter: TurnWaiter, item: Record<string, unknown>) {
@@ -433,9 +288,7 @@ function recordTextItem(waiter: TurnWaiter, item: Record<string, unknown>) {
   reportedText.texts.add(item.text.trim());
   try {
     waiter.onText(item.text);
-  } catch {
-    // Progress display must not break the turn.
-  }
+  } catch {}
 }
 
 function recordItem(
@@ -447,7 +300,16 @@ function recordItem(
   if (turnId !== session.activeTurnId || !session.activeWaiter) return false;
   const item = asRecord(params.item);
   if (!item) return true;
-  recordToolItem(session.activeWaiter, item);
+  const waiter = session.activeWaiter;
+  if (
+    TOOL_ITEM_TYPES.has(String(item.type)) ||
+    item.type === "collabAgentToolCall" ||
+    codexReasoningText(item) ||
+    (item.type === "agentMessage" && readString(item, "text")?.trim())
+  )
+    waiter.execution.modelOutput();
+  if (completed) waiter.execution.recordJobStates(item);
+  recordToolItem(waiter, item);
   if (
     completed &&
     item.type === "agentMessage" &&
@@ -457,7 +319,6 @@ function recordItem(
     recordTextItem(session.activeWaiter, item);
   }
   if (completed) {
-    // Completed tool items carry their full output; reasoning its summary.
     const result = describeCodexToolResult(item);
     if (result) emitProgress(session.activeWaiter.onToolResult, result);
     const reasoning = codexReasoningText(item);
@@ -480,6 +341,9 @@ function settleTurn(
   session.activeWaiter = undefined;
   const status = readString(turn, "status");
   const completed = status === "completed";
+  session.finishedTurns.add(turnId);
+  const report = turnReport(params) || waiter.latestAgentMessage || "";
+  if (report.trim()) waiter.execution.modelOutput();
   const turnError = asRecord(turn?.error);
   const failure = turnFailureMessage(turnError, waiter.errors);
   waiter.resolve({
@@ -487,11 +351,14 @@ function settleTurn(
       agentId: `codex_${session.threadId}`,
       runtimeSessionId: session.threadId,
       model: waiter.model,
-      report: turnReport(params) || waiter.latestAgentMessage || "",
+      report,
       success: completed,
       ...(completed
         ? {}
-        : { error: failure ?? `Codex turn ${status ?? "failed"}` }),
+        : {
+            error: failure ?? `Codex turn ${status ?? "failed"}`,
+            errorCode: turnFailureCode(turnError, waiter.errors),
+          }),
       durationMs: Date.now() - waiter.startedAt,
     },
     capacityFailure:
@@ -502,7 +369,6 @@ function settleTurn(
     ranTool: waiter.ranTool,
     steered: waiter.steered,
   });
-  scheduleIdleSessionCleanup(session);
   return true;
 }
 
@@ -513,7 +379,6 @@ function recordError(
   const turnId = readString(params, "turnId");
   if (turnId !== session.activeTurnId || !session.activeWaiter) return false;
   const error = asRecord(params.error);
-  // `willRetry` notices are progress ("Reconnecting... 1/5"), not the failure.
   if (error && params.willRetry !== true) {
     session.activeWaiter.errors.push(error);
   }
@@ -525,6 +390,22 @@ function handleNotification(
   message: JsonRpcMessage,
 ): boolean {
   if (!message.params) return true;
+  const params = message.params;
+  const threadId = readString(params, "threadId");
+  if (threadId && threadId !== session.threadId) return true;
+  const turnId =
+    readString(params, "turnId") ?? readString(asRecord(params.turn), "id");
+  if (turnId && session.finishedTurns.has(turnId)) return true;
+  if (
+    message.method === "item/agentMessage/delta" ||
+    message.method === "item/reasoning/summaryTextDelta" ||
+    message.method === "item/reasoning/textDelta"
+  ) {
+    if (!turnId || turnId !== session.activeTurnId) return false;
+    if (readString(params, "delta")?.trim())
+      session.activeWaiter?.execution.modelOutput();
+    return true;
+  }
   if (message.method === "item/started") {
     return recordItem(session, message.params, false);
   }
@@ -575,10 +456,6 @@ function scheduleIdleSessionCleanup(session: CodexSession): void {
 export const CODEX_NOT_SIGNED_IN_ERROR =
   "Codex is not signed in. Run `codex login` on this computer.";
 
-/**
- * Codex reports `requiresOpenaiAuth: false` when its model provider needs no
- * OpenAI login, such as the Letta proxy used by managed sandboxes.
- */
 async function assertCodexSignedIn(client: CodexAppServerClient) {
   const timeout = Promise.withResolvers<null>();
   const timer = setTimeout(() => timeout.resolve(null), 10_000);
@@ -592,7 +469,6 @@ async function assertCodexSignedIn(client: CodexAppServerClient) {
   } catch (error) {
     if (error instanceof Error && error.message === CODEX_NOT_SIGNED_IN_ERROR)
       throw error;
-    // Codex without account/read: the turn itself reports provider failures.
   } finally {
     clearTimeout(timer);
   }
@@ -607,7 +483,11 @@ async function createSession(
     AGENT_ID: options.parentAgentId,
     LETTA_AGENT_ID: options.parentAgentId,
   });
+  const cloudConfigArgs = deps.createTransport
+    ? []
+    : cloudToolsConfigArgs(await discoverCloudToolsConfig(env));
   let transport = (deps.createTransport ?? spawnTransport)({
+    configArgs: cloudConfigArgs,
     cwd: options.cwd,
     env,
   });
@@ -618,7 +498,6 @@ async function createSession(
       transport,
       (message) => {
         if (!session) pendingNotifications.push(message);
-        // Replay swaps in a new queue, so always push to the current one.
         else if (!handleNotification(session, message)) {
           session.pendingNotifications.push(message);
         }
@@ -637,13 +516,18 @@ async function createSession(
     await assertCodexSignedIn(client);
     trace = deps.createTransport
       ? undefined
-      : await traceCodexLaunch(options.traceContext, env, client);
+      : await traceCodexLaunch(
+          options.traceContext,
+          env,
+          client,
+          options.resumeThreadId,
+        );
     if (trace) {
       client.dispose();
       transport = spawnTransport({
         cwd: options.cwd,
         env,
-        configArgs: trace.args,
+        configArgs: [...cloudConfigArgs, ...trace.args],
       });
       client = makeClient();
       await client.initialize();
@@ -652,10 +536,20 @@ async function createSession(
       void transport.exited
         ?.finally(() => trace?.close())
         .catch(() => undefined);
+    if (options.skillRoots?.length) {
+      await client
+        .request("skills/extraRoots/set", {
+          extraRoots: options.skillRoots,
+        })
+        .catch((error) => {
+          if (error.code !== -32601) throw error;
+        });
+    }
     const method = options.resumeThreadId ? "thread/resume" : "thread/start";
     const params = options.resumeThreadId
       ? {
           threadId: options.resumeThreadId,
+          model: options.model,
           ...(options.mcpReminder
             ? { developerInstructions: options.mcpReminder }
             : {}),
@@ -667,7 +561,7 @@ async function createSession(
           sandbox: "danger-full-access",
           developerInstructions: options.mcpReminder,
         };
-    response = await client.request(method, { ...params, ...trace?.params });
+    response = await client.request(method, params);
   } catch (error) {
     void trace?.close();
     client.dispose();
@@ -680,36 +574,24 @@ async function createSession(
     throw new Error("Codex app-server returned no native thread ID");
   }
   trace?.setSessionId(threadId);
+  if (options.threadName && !options.resumeThreadId)
+    await client
+      .request("thread/name/set", { threadId, name: options.threadName })
+      .catch(() => undefined);
   session = {
     threadId,
     client,
     cwd: readString(thread, "cwd") ?? options.cwd,
     parentAgentId: options.parentAgentId,
-    model: options.model,
+    model: readString(response, "model") ?? options.model,
     startLock: Promise.resolve(),
     pendingNotifications,
+    finishedTurns: new Set(),
     idleTimeoutMs: deps.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
     sleep: deps.sleep ?? sleep,
   };
   sessions.set(threadId, session);
   return session;
-}
-
-async function withSessionLock<T>(
-  session: CodexSession,
-  operation: () => Promise<T>,
-): Promise<T> {
-  const previous = session.startLock;
-  let release!: () => void;
-  session.startLock = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-  }
 }
 
 interface TurnAttempt {
@@ -719,7 +601,7 @@ interface TurnAttempt {
 
 type TurnListenerOptions = Pick<
   CodexTurnOptions,
-  "onToolCall" | "onText" | "onToolResult" | "onReasoning"
+  "onToolCall" | "onText" | "onToolResult" | "onReasoning" | "reasoningEffort"
 >;
 
 type TurnListeners = TurnListenerOptions & {
@@ -731,6 +613,7 @@ async function startTurnAttempt(
   prompt: string,
   startedAt: number,
   listeners: TurnListeners,
+  execution: CodexTurnLifecycle,
 ): Promise<TurnAttempt> {
   if (session.activeTurnId) {
     throw new Error("Codex thread already has an active turn");
@@ -739,11 +622,9 @@ async function startTurnAttempt(
   const response = await session.client.request("turn/start", {
     threadId: session.threadId,
     input: textInput(prompt),
+    effort: listeners.reasoningEffort,
     cwd: session.cwd,
-    model: session.model,
     approvalPolicy: "never",
-    // Unattended subagent: no approval relay exists, so run without the
-    // workspace sandbox rather than failing writes outside cwd.
     sandboxPolicy: { type: "dangerFullAccess" },
   });
   const turn = asRecord(response.turn);
@@ -753,6 +634,7 @@ async function startTurnAttempt(
     session.activeTurnId = turnId;
     session.activeWaiter = {
       turnId,
+      execution,
       resolve,
       startedAt,
       model: session.model,
@@ -774,71 +656,88 @@ async function startTurnAttempt(
 async function startTurnUnlocked(
   session: CodexSession,
   prompt: string,
-  signal?: AbortSignal,
-  onStarted?: (threadId: string, turnId: string) => void,
-  { onToolCall, onText, onToolResult, onReasoning }: TurnListenerOptions = {},
+  signal: AbortSignal | undefined,
+  onStarted: CodexTurnOptions["onStarted"],
+  options: TurnListenerOptions,
+  execution: CodexTurnLifecycle,
 ): Promise<CodexTurnHandle> {
   const startedAt = Date.now();
   const listeners: TurnListeners = {
-    onToolCall,
-    onText,
-    onToolResult,
-    onReasoning,
+    ...options,
     reportedText: { itemIds: new Set(), texts: new Set() },
   };
-  const first = await startTurnAttempt(session, prompt, startedAt, listeners);
-  let currentTurnId = first.turnId;
+  const first = await startTurnAttempt(
+    session,
+    prompt,
+    startedAt,
+    listeners,
+    execution,
+  );
+  let lastTurnId = first.turnId;
   let interrupted = false;
   onStarted?.(session.threadId, first.turnId);
   replayPendingNotifications(session);
   const interrupt = async () => {
     interrupted = true;
+    if (execution.lifecycle.waiting) {
+      execution.stop();
+      return;
+    }
+    if (session.execution !== execution || execution.lifecycle.outcome) return;
     await session.client.request("turn/interrupt", {
       threadId: session.threadId,
-      turnId: currentTurnId,
+      turnId: session.activeTurnId ?? lastTurnId,
     });
   };
   const abort = () => void interrupt().catch(() => undefined);
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
-  // A 409 means the provider had no capacity for this request. Replay the same
-  // prompt on the same thread only while doing so cannot repeat side effects.
-  const completion = (async (): Promise<SubagentResult> => {
+  const finish = (result: SubagentResult, turnId: string) => {
+    execution.finish(result, turnId, interrupted || signal?.aborted);
+    return execution.completion;
+  };
+  void (async () => {
     let attempt = first;
     for (let retry = 0; ; retry++) {
       const outcome = await attempt.outcome;
-      if (!outcome.capacityFailure) return outcome.result;
+      if (!outcome.capacityFailure)
+        return finish(outcome.result, attempt.turnId);
       const delay = CAPACITY_RETRY_DELAYS_MS[retry];
       const canRetry = () =>
         !interrupted &&
+        !execution.lifecycle.outcome &&
         !signal?.aborted &&
         !outcome.ranTool &&
         !outcome.steered;
       if (delay === undefined || !canRetry()) {
-        return capacityResult(outcome.result);
+        return finish(capacityResult(outcome.result), attempt.turnId);
       }
+      execution.recordRetryReport(outcome.result.report);
       await session.sleep(delay);
-      if (!canRetry()) return capacityResult(outcome.result);
+      if (!canRetry())
+        return finish(capacityResult(outcome.result), attempt.turnId);
       try {
         attempt = await withSessionLock(session, async () => {
+          if (!canRetry()) return attempt;
           const next = await startTurnAttempt(
             session,
             prompt,
             startedAt,
             listeners,
+            execution,
           );
-          currentTurnId = next.turnId;
+          lastTurnId = next.turnId;
           replayPendingNotifications(session);
           return next;
         });
       } catch {
-        // The session closed or another turn started during backoff.
-        return capacityResult(outcome.result);
+        return finish(capacityResult(outcome.result), attempt.turnId);
       }
       if (interrupted || signal?.aborted) abort();
     }
-  })();
-  completion.finally(() => signal?.removeEventListener("abort", abort));
+  })().catch((error) => execution.fail(error));
+  const completion = execution.completion;
+  void completion.then(() => signal?.removeEventListener("abort", abort));
   return {
     threadId: session.threadId,
     turnId: first.turnId,
@@ -847,39 +746,71 @@ async function startTurnUnlocked(
   };
 }
 
-function startTurn(
+function createExecution(session: CodexSession, options: CodexTurnOptions) {
+  const execution = new CodexTurnLifecycle(options, session.threadId);
+  session.execution = execution;
+  void execution.completion.then(() => {
+    if (session.execution !== execution) return;
+    session.execution = undefined;
+    if (sessions.get(session.threadId) === session)
+      scheduleIdleSessionCleanup(session);
+  });
+  return execution;
+}
+
+async function startExecutionTurn(
   session: CodexSession,
-  options: Pick<
-    CodexTurnOptions,
-    | "prompt"
-    | "signal"
-    | "onStarted"
-    | "beforeStart"
-    | keyof TurnListenerOptions
-  >,
-): Promise<CodexTurnHandle> {
-  return withSessionLock(session, async () => {
-    await options.beforeStart?.(session.threadId);
-    return startTurnUnlocked(
+  options: CodexTurnOptions,
+  signal?: AbortSignal,
+) {
+  const previous = session.execution;
+  if (previous && !previous.lifecycle.outcome && !previous.lifecycle.waiting)
+    throw new Error("Codex thread is still completing a turn");
+  let execution = previous?.lifecycle.waiting
+    ? previous
+    : createExecution(session, options);
+  try {
+    if (execution !== previous) await options.beforeStart?.(session.threadId);
+    options.signal?.throwIfAborted();
+    if (execution.lifecycle.outcome)
+      execution = createExecution(session, options);
+    execution.lifecycle.handle({ type: "woke" });
+    const handle = await startTurnUnlocked(
       session,
       options.prompt,
-      options.signal,
+      signal,
       options.onStarted,
       options,
+      execution,
     );
-  });
+    return { handle, execution, continued: execution === previous };
+  } catch (error) {
+    if (execution !== previous || !execution.lifecycle.waiting)
+      execution.fail(error, options.signal?.aborted);
+    throw error;
+  }
 }
 
 export async function startCodexTurn(
   options: CodexTurnOptions,
   deps: CodexAppServerDependencies = {},
 ): Promise<CodexTurnHandle> {
-  const session = await createSession(options, deps);
+  let session: CodexSession | undefined;
   try {
-    const handle = await startTurn(session, options);
-    return handle;
+    const created = await createSession(options, deps);
+    session = created;
+    return await withSessionLock(
+      created,
+      async () =>
+        (await startExecutionTurn(created, options, options.signal)).handle,
+    );
   } catch (error) {
-    disposeSession(session);
+    if (session) disposeSession(session);
+    else
+      new CodexTurnLifecycle(options, options.resumeThreadId).fail(
+        error,
+        options.signal?.aborted,
+      );
     throw error;
   }
 }
@@ -908,54 +839,77 @@ export async function sendCodexMessage(
   options: Omit<CodexTurnOptions, "resumeThreadId"> & { threadId: string },
   deps: CodexAppServerDependencies = {},
 ): Promise<CodexMessageReceipt> {
-  const session = await resumeSession(options.threadId, options, deps);
+  let session: CodexSession;
   try {
-    return await withSessionLock(session, async () => {
-      const activeTurnId = session.activeTurnId;
-      if (activeTurnId) {
-        try {
-          await session.client.request("turn/steer", {
-            threadId: session.threadId,
-            expectedTurnId: activeTurnId,
-            input: textInput(options.prompt),
-          });
-          if (session.activeWaiter?.turnId === activeTurnId) {
-            session.activeWaiter.steered = true;
+    session = await resumeSession(options.threadId, options, deps);
+  } catch (error) {
+    new CodexTurnLifecycle(options, options.threadId).fail(
+      error,
+      options.signal?.aborted,
+    );
+    throw error;
+  }
+  try {
+    return await withCodexSteerReceipt<CodexMessageReceipt>((delivery) => {
+      const initialTurnId = session.activeTurnId;
+      const queuedReceipt = (turnId: string): CodexMessageReceipt => ({
+        mode: "steered",
+        threadId: session.threadId,
+        turnId,
+        queued: true,
+      });
+      if (initialTurnId) delivery.startWaiting(queuedReceipt(initialTurnId));
+      return withSessionLock(session, async () => {
+        options.signal?.throwIfAborted();
+        const activeTurnId = session.activeTurnId;
+        if (delivery.queued && activeTurnId !== initialTurnId)
+          throw new Error("Turn ended before queued message could steer it");
+        if (activeTurnId) {
+          delivery.startWaiting(queuedReceipt(activeTurnId));
+          try {
+            await session.client.request("turn/steer", {
+              threadId: session.threadId,
+              expectedTurnId: activeTurnId,
+              input: textInput(options.prompt),
+            });
+            if (session.activeWaiter?.turnId === activeTurnId) {
+              session.activeWaiter.steered = true;
+            }
+            return {
+              mode: "steered",
+              threadId: session.threadId,
+              turnId: activeTurnId,
+            };
+          } catch (error) {
+            if (delivery.queued) throw error;
+            delivery.stopWaiting();
+            await waitForRejectedCodexSteer(session, activeTurnId, error);
           }
-          return {
-            mode: "steered",
-            threadId: session.threadId,
-            turnId: activeTurnId,
-          };
-        } catch (error) {
-          if (session.activeTurnId === activeTurnId) throw error;
-          // The matching turn completed while steering. Start exactly one new turn.
         }
-      }
-      options.signal?.throwIfAborted();
-      updateExternalTraceTask(session.threadId, options.traceContext);
-      await options.beforeStart?.(session.threadId);
-      const handle = await startTurnUnlocked(
-        session,
-        options.prompt,
-        undefined,
-        options.onStarted,
-        options,
-      );
-      if (options.signal?.aborted) {
-        await handle.interrupt();
-        options.signal.throwIfAborted();
-      }
-      return {
-        mode: "new_turn",
-        threadId: handle.threadId,
-        turnId: handle.turnId,
-        completion: handle.completion,
-        interrupt: handle.interrupt,
-      };
+        delivery.stopWaiting();
+        options.signal?.throwIfAborted();
+        if (!session.execution?.lifecycle.waiting)
+          updateExternalTraceTask(session.threadId, options.traceContext);
+        const { handle, execution, continued } = await startExecutionTurn(
+          session,
+          options,
+        );
+        if (options.signal?.aborted) {
+          await handle.interrupt();
+          options.signal.throwIfAborted();
+        }
+        return {
+          mode: continued ? "continued" : "new_turn",
+          lifecycle: execution.lifecycle,
+          threadId: handle.threadId,
+          turnId: handle.turnId,
+          completion: handle.completion,
+          interrupt: handle.interrupt,
+        };
+      });
     });
   } catch (error) {
-    if (!session.activeTurnId && sessions.get(session.threadId) === session) {
+    if (!session.execution && sessions.get(session.threadId) === session) {
       scheduleIdleSessionCleanup(session);
     }
     throw error;
@@ -984,17 +938,26 @@ export async function runCodexTurn(
 export async function stopCodexSession(threadId: string): Promise<boolean> {
   const session = sessions.get(threadId);
   if (!session) return false;
-  await session.client.stop();
+  session.stopRequested = true;
+  try {
+    await session.client.stop();
+  } finally {
+    session.stopRequested = false;
+  }
   if (sessions.get(threadId) === session) sessions.delete(threadId);
   return true;
 }
 
 export function hasActiveCodexTurn(threadId: string): boolean {
-  return Boolean(sessions.get(threadId)?.activeTurnId);
+  const active = sessions.get(threadId);
+  return Boolean(active?.activeTurnId || active?.execution?.lifecycle.waiting);
 }
 
 export function __resetCodexSessionsForTests(): void {
-  for (const session of sessions.values()) session.client.dispose();
+  for (const session of sessions.values()) {
+    session.execution?.stop();
+    session.client.dispose();
+  }
   sessions.clear();
   sessionCreations.clear();
 }

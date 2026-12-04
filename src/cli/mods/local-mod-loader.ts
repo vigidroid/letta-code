@@ -17,6 +17,7 @@ import {
 import type { ModCapabilities } from "@/mods/types";
 import { getAllLettaToolNames, getServerToolName } from "@/tools/manager";
 import { getRemovedToolNames } from "@/tools/removed-tools";
+import { subagentToolAliases } from "@/utils/subagent-tool-names";
 import { TUI_MOD_CAPABILITIES } from "./capabilities";
 
 function stripSlash(command: string): string {
@@ -28,12 +29,11 @@ function getDefaultBuiltinCommandIds(): Set<string> {
 }
 
 function getDefaultReservedToolNames(): Set<string> {
-  // Removed built-ins stay reserved so a mod cannot inherit their permission
-  // aliases and approval rendering.
   const reserved = new Set<string>(getRemovedToolNames());
   for (const toolName of getAllLettaToolNames()) {
     reserved.add(toolName);
     reserved.add(getServerToolName(toolName));
+    for (const alias of subagentToolAliases(toolName)) reserved.add(alias);
   }
   return reserved;
 }

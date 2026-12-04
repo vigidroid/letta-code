@@ -7,8 +7,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
+import type { SubagentLifecycle } from "@/agent/subagents/lifecycle";
 import { scrubSecretsFromString } from "@/tools/secret-substitution";
+import { GroupedMap } from "@/utils/grouped-map";
 
 type TimerHandle = ReturnType<typeof setTimeout>;
 
@@ -22,41 +24,31 @@ export interface BackgroundRuntimeScope {
 }
 
 export interface BackgroundProcess {
-  /** Serializes durable monitor updates; absent for local processes. */
   persistState?: () => Promise<void>;
   process: BackgroundProcessHandle;
   completion?: Promise<unknown>;
   terminate?: () => void;
+  foregroundBash?: boolean;
   command: string;
-  /**
-   * Recent output lines that Bash replays in its completion notification.
-   * Other background work keeps its output only in the output file.
-   */
   stdout?: string[];
   stderr?: string[];
   status: "running" | "completed" | "failed";
   exitCode: number | null;
   startTime?: Date;
-  outputFile?: string; // File path for persistent output
+  outputFile?: string;
   totalStdoutLines?: number;
   totalStderrLines?: number;
   cleanupTimer?: TimerHandle;
   runtimeScope?: BackgroundRuntimeScope;
-  /** Authenticated Cloud user responsible for launching this process. */
   actingUserId?: string | null;
   kind?: "monitor" | "workflow" | "tool";
-  /** Tool execution lives on a controller that cannot be cancelled locally. */
   remote?: boolean;
   cancel?: () => Promise<{ killed: boolean; output: string }>;
   description?: string;
+  monitorEndStatus?: "expired" | "stopped" | "paused";
   monitorSource?: "command" | "websocket" | "script" | "github_pull_request";
   persistent?: boolean;
   secrets?: Readonly<Record<string, string>>;
-  /**
-   * Set when the agent deliberately stops the shell (TaskStop) so the
-   * resulting "exit" event does not wake it with a failure notification for a
-   * process it just killed on purpose.
-   */
   completionNotificationSuppressed?: boolean;
 }
 
@@ -65,27 +57,47 @@ export interface BackgroundTask {
   subagentType: string;
   displayType?: string;
   subagentId: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "timed_out";
   error?: string;
   startTime: Date;
   outputFile: string;
   abortController?: AbortController;
-  /** Resolves once the local subagent launcher and its process tree have stopped. */
   completion?: Promise<void>;
-  /** Confirm cancellation with the listener that owns an accepted turn. */
   stop?: () => Promise<void>;
-  /** Process exit is confirmed; only wake cancellation remains to retry. */
   cancelPendingWakes?: () => Promise<void>;
-  /** Runs on another computer or in Cloud; stopping it must cancel Cloud. */
   remote?: boolean;
+  remoteFollower?: boolean;
   cleanupTimer?: TimerHandle;
   runtimeScope?: BackgroundRuntimeScope;
-  /** Authenticated Cloud user responsible for launching this task. */
   actingUserId?: string | null;
+  lifecycle?: SubagentLifecycle;
 }
 
-export const backgroundProcesses = new Map<string, BackgroundProcess>();
-export const backgroundTasks = new Map<string, BackgroundTask>();
+export function backgroundScopeKey(
+  agentId: string | null,
+  conversationId: string,
+): string {
+  return JSON.stringify([agentId, conversationId]);
+}
+
+function processGroups(entry: {
+  runtimeScope?: BackgroundRuntimeScope;
+}): string[] {
+  const scope = entry.runtimeScope;
+  return scope
+    ? [
+        backgroundScopeKey(scope.agentId, scope.conversationId),
+        backgroundScopeKey(null, scope.conversationId),
+      ]
+    : [];
+}
+
+export const backgroundProcesses = new GroupedMap<string, BackgroundProcess>(
+  processGroups,
+);
+export const backgroundTasks = new GroupedMap<string, BackgroundTask>(
+  processGroups,
+);
 
 type BackgroundProcessStateListener = (scope?: BackgroundRuntimeScope) => void;
 
@@ -102,6 +114,12 @@ export function subscribeToBackgroundProcessState(
 export function notifyBackgroundProcessStateChanged(
   scope?: BackgroundRuntimeScope,
 ): void {
+  for (const key of scope
+    ? processGroups({ runtimeScope: scope })
+    : [undefined]) {
+    backgroundProcesses.touch(key);
+    backgroundTasks.touch(key);
+  }
   for (const listener of backgroundProcessStateListeners) {
     listener(scope);
   }
@@ -182,7 +200,7 @@ export function unrefTimer(timer: TimerHandle): void {
 
 function scheduleCompletedEntryCleanup<
   T extends {
-    status: "running" | "completed" | "failed";
+    status: string;
     cleanupTimer?: TimerHandle;
   },
 >(entries: Map<string, T>, id: string): void {
@@ -217,7 +235,6 @@ function trimBufferedLines(lines: string[]): string[] {
     charCount -= (removed?.length ?? 0) + 1;
   }
 
-  // Keep the most recent tail when a single line is still too long.
   if (retained.length === 1 && charCount > maxChars) {
     const [line] = retained;
     if (line !== undefined) {
@@ -257,9 +274,9 @@ export function clearBackgroundTaskCleanup(id: string): void {
   }
 }
 
-function countRunningEntries<
-  T extends { status: "running" | "completed" | "failed" },
->(entries: Map<string, T>): number {
+function countRunningEntries<T extends { status: string }>(
+  entries: Map<string, T>,
+): number {
   let count = 0;
   for (const entry of entries.values()) {
     if (entry.status === "running") {
@@ -278,11 +295,34 @@ export function assertBackgroundProcessCapacity(): void {
   }
 }
 
-export function assertBackgroundTaskCapacity(): void {
-  const runningCount = countRunningEntries(backgroundTasks);
-  if (runningCount >= backgroundRetentionConfig.maxRunningTasks) {
+let pendingRemoteTasks = 0;
+
+export function reserveRemoteBackgroundTask(): () => void {
+  assertBackgroundTaskCapacity(true);
+  pendingRemoteTasks++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    pendingRemoteTasks--;
+  };
+}
+
+export function assertBackgroundTaskCapacity(remote = false): void {
+  const limit = remote
+    ? Number(process.env.LETTA_MAX_REMOTE_RUNNING_TASKS)
+    : backgroundRetentionConfig.maxRunningTasks;
+  if (remote && (!Number.isSafeInteger(limit) || limit <= 0)) return;
+
+  let runningCount = remote ? pendingRemoteTasks : 0;
+  for (const task of backgroundTasks.values()) {
+    if (task.status === "running" && (task.remote === true) === remote) {
+      runningCount++;
+    }
+  }
+  if (runningCount >= limit) {
     throw new Error(
-      `Too many background tasks already running (${runningCount}/${backgroundRetentionConfig.maxRunningTasks}). Wait for one to finish before starting another.`,
+      `Too many background tasks already running (${runningCount}/${limit}). Wait for one to finish before starting another.`,
     );
   }
 }
@@ -292,6 +332,8 @@ export function scheduleBackgroundProcessCleanup(id: string): void {
 }
 
 export function scheduleBackgroundTaskCleanup(id: string): void {
+  const task = backgroundTasks.get(id);
+  if (task) notifyBackgroundProcessStateChanged(task.runtimeScope);
   scheduleCompletedEntryCleanup(backgroundTasks, id);
 }
 
@@ -325,11 +367,26 @@ export function appendBackgroundProcessOutput(
   ]);
 }
 
-/**
- * Get a temp directory for background task output files.
- * Uses LETTA_SCRATCHPAD if set. Otherwise creates one private temp directory
- * for this process so fixed log filenames do not collide across users or runs.
- */
+export function isActiveBackgroundOutputDir(path: string): boolean {
+  const scratchpad = process.env.LETTA_SCRATCHPAD;
+  if (
+    path === backgroundOutputDir ||
+    (scratchpad && path === resolve(scratchpad))
+  ) {
+    return true;
+  }
+  const owner = /^letta-background-(\d+)-/.exec(basename(path));
+  if (!owner) return false;
+  const pid = Number(owner[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export function getBackgroundOutputDir(): string {
   const scratchpad = process.env.LETTA_SCRATCHPAD;
   if (scratchpad) {
@@ -337,7 +394,9 @@ export function getBackgroundOutputDir(): string {
   }
 
   if (!backgroundOutputDir) {
-    backgroundOutputDir = mkdtempSync(join(tmpdir(), "letta-background-"));
+    backgroundOutputDir = mkdtempSync(
+      join(tmpdir(), `letta-background-${process.pid}-`),
+    );
     chmodSync(backgroundOutputDir, 0o700);
   }
 
@@ -356,9 +415,6 @@ function ensureBackgroundOutputDir(dir: string): void {
   }
 }
 
-/**
- * Create a unique output file path for a background process/task.
- */
 export function createBackgroundOutputFile(id: string): string {
   const dir = getBackgroundOutputDir();
 
@@ -370,15 +426,6 @@ export function createBackgroundOutputFile(id: string): string {
   return filePath;
 }
 
-/**
- * Append content to a background output file.
- *
- * Returns `true` on success, `false` on failure such as ENOSPC. The function
- * never throws so that callers inside event callbacks (stdout/stderr data
- * handlers) do not propagate the exception and crash the host process.
- * Callers should check the return value and degrade the affected session or
- * background process instead of pretending the write succeeded.
- */
 export function appendToOutputFile(filePath: string, content: string): boolean {
   try {
     appendFileSync(filePath, content);
@@ -391,9 +438,6 @@ export function appendToOutputFile(filePath: string, content: string): boolean {
 export function scrubCompletedBackgroundOutput(
   processState: BackgroundProcess,
 ): boolean {
-  // Always scrub, even when the command referenced no secrets:
-  // scrubSecretsFromString covers the ambient runtime auth values (at minimum
-  // the effective LETTA_API_KEY) that every shell child inherits.
   if (!processState.outputFile) return true;
   try {
     const content = readFileSync(processState.outputFile, "utf8");

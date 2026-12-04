@@ -1,15 +1,6 @@
-/**
- * Helpers for the /init slash command.
- *
- * Pure functions live here; App.tsx keeps the orchestration
- * (commandRunner, processConversation, setCommandRunning, etc.)
- */
-
 import { getSnapshot as getSubagentSnapshot } from "@/agent/subagent-state";
 import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from "@/constants";
 import { gatherGitContextSnapshot } from "./git-context";
-
-// ── Guard ──────────────────────────────────────────────────
 
 export function hasActiveInitSubagent(): boolean {
   const snapshot = getSubagentSnapshot();
@@ -20,11 +11,12 @@ export function hasActiveInitSubagent(): boolean {
   );
 }
 
-// ── Git context ────────────────────────────────────────────
-
-export function gatherInitGitContext(): { context: string; identity: string } {
+export async function gatherInitGitContext(
+  cwd?: string,
+): Promise<{ context: string; identity: string }> {
   try {
-    const git = gatherGitContextSnapshot({
+    const git = await gatherGitContextSnapshot({
+      cwd,
       recentCommitLimit: 10,
     });
     if (!git.isGitRepo) {
@@ -52,9 +44,6 @@ ${git.recentCommits || "No commits yet"}
   }
 }
 
-// ── Init subagent prompt helper ───────────────────────────
-
-/** Prompt for the init subagent. */
 export function buildShallowInitPrompt(args: {
   agentId: string;
   workingDirectory: string;
@@ -88,9 +77,6 @@ ${args.existingMemoryPaths.length > 0 ? `Paths:\n${args.existingMemoryPaths.map(
 `.trim();
 }
 
-// ── Interactive init (primary agent) ─────────────────────
-
-/** Message for the primary agent via processConversation when user runs /init. */
 export function buildInitMessage(args: {
   gitContext: string;
   memoryDir?: string;

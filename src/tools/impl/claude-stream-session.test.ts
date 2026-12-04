@@ -24,7 +24,11 @@ afterEach(() => {
 
 describe("Claude stream sessions", () => {
   test("launches unattended subagents with bypassed permissions", async () => {
-    const args = buildClaudeStreamArgs({ sessionId: SESSION_ID });
+    const args = buildClaudeStreamArgs({
+      sessionId: SESSION_ID,
+      reasoningEffort: "max",
+    });
+    expect(args[args.indexOf("--effort") + 1]).toBe("max");
     expect(args).toContain("--permission-mode");
     expect(args[args.indexOf("--permission-mode") + 1]).toBe(
       "bypassPermissions",
@@ -226,7 +230,7 @@ describe("Claude stream sessions", () => {
         fixture.emit({ type: "result", is_error: false, result: "FINISHED" });
         expect(await running).toMatchObject({
           success: true,
-          report: "FINISHED",
+          report: "WAITING\n\nFINISHED",
         });
         expect(fixture.ended()).toBe(true);
       } finally {
@@ -307,7 +311,7 @@ describe("Claude stream sessions", () => {
         fixture.emit({ type: "result", is_error: false, result: "STEERED" });
         expect(await running).toMatchObject({
           success: true,
-          report: "STEERED",
+          report: "WAITING\n\nSTEERED",
         });
       } finally {
         teardownFixture(fixture);
@@ -338,7 +342,7 @@ describe("Claude stream sessions", () => {
         const result = await awaitWithLiveLoop(running);
         expect(result.success).toBe(true);
         expect(result.report).toStartWith("WAITING");
-        expect(result.report).toContain("background tasks were still running");
+        expect(result.report).toContain("The jobs were left running");
         expect(fixture.ended()).toBe(true);
       } finally {
         teardownFixture(fixture);
@@ -348,7 +352,7 @@ describe("Claude stream sessions", () => {
   );
 
   test(
-    "reports an errored held result as failed when the cap fires",
+    "fails on an errored turn without waiting on background tasks",
     async () => {
       const fixture = transportFixture();
       try {
@@ -368,9 +372,8 @@ describe("Claude stream sessions", () => {
         fixture.emit({ type: "result", is_error: true, result: "BROKE" });
         const result = await awaitWithLiveLoop(running);
         expect(result.success).toBe(false);
-        expect(result.report).toStartWith("BROKE");
-        expect(result.report).toContain("background tasks were still running");
-        expect(result.error).toStartWith("BROKE");
+        expect(result.report).toBe("");
+        expect(result.error).toBe("BROKE");
         expect(fixture.ended()).toBe(true);
       } finally {
         teardownFixture(fixture);
@@ -406,7 +409,6 @@ describe("Claude stream sessions", () => {
         fixture.emit({ type: "result", is_error: false, result: "DONE" });
         const result = await running;
         expect(result).toMatchObject({ success: true, report: "DONE" });
-        // Late lines flushed after settle must not re-arm the cap.
         fixture.emit({
           type: "system",
           subtype: "background_tasks_changed",
@@ -797,7 +799,6 @@ describe("Claude stream sessions", () => {
       },
     };
     fixture.emit(toolUse);
-    // Claude Code can repeat an assistant message; each block counts once.
     fixture.emit(toolUse);
     fixture.emit({
       type: "result",
@@ -813,7 +814,6 @@ describe("Claude stream sessions", () => {
     expect(calls[0]?.args).toBe('{"command":"ls"}');
     expect(calls[1]?.args.length).toBeLessThanOrEqual(1_001);
     expect(calls[1]?.args.endsWith("…")).toBe(true);
-    // The display args are short; the event log gets the full input.
     expect(calls[1]?.input).toEqual({
       file_path: "a.txt",
       content: "x".repeat(2_000),
@@ -898,7 +898,6 @@ describe("Claude stream sessions", () => {
       },
     };
     fixture.emit(text);
-    // A repeated message reports its text once.
     fixture.emit(text);
     fixture.emit({
       type: "assistant",

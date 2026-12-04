@@ -17,12 +17,12 @@ import {
   buildReflectionSubagentPrompt,
   finalizeAutoReflectionPayload,
   finalizeMultiReflectionPayload,
-  getReflectionTranscriptPaths,
   getReflectionTranscriptState,
   listReflectionTranscriptCandidates,
   REFLECTION_STATE_SCHEMA_VERSION,
   readReflectionAutoSelection,
 } from "@/cli/helpers/reflection-transcript";
+import { getReflectionTranscriptPaths } from "@/cli/helpers/reflection-transcript-paths";
 import { DIRECTORY_LIMIT_ENV } from "@/utils/directory-limits";
 
 const DIRECTORY_LIMIT_ENV_KEYS = Object.values(DIRECTORY_LIMIT_ENV);
@@ -57,7 +57,7 @@ describe("reflectionTranscript helper", () => {
     await rm(testRoot, { recursive: true, force: true });
   });
 
-  test("auto payload advances message-id state on success", async () => {
+  test("auto payload is removed and message-id state advances on success", async () => {
     await appendTranscriptDeltaJsonl(agentId, conversationId, [
       { kind: "user", id: "u1", text: "hello", messageId: "u1" },
       {
@@ -106,8 +106,7 @@ describe("reflectionTranscript helper", () => {
       payload.endSnapshotLine,
       true,
     );
-
-    expect(existsSync(payload.payloadPath)).toBe(true);
+    expect(existsSync(payload.payloadPath)).toBe(false);
 
     const stateRaw = await readFile(paths.statePath, "utf-8");
     const state = JSON.parse(stateRaw) as {
@@ -130,7 +129,7 @@ describe("reflectionTranscript helper", () => {
     expect(secondPayload).toBeNull();
   });
 
-  test("auto payload keeps message-id state on failure", async () => {
+  test("auto payload is removed and message-id state is preserved on failure", async () => {
     await appendTranscriptDeltaJsonl(agentId, conversationId, [
       { kind: "user", id: "u1", text: "remember this", messageId: "u1" },
     ]);
@@ -154,6 +153,7 @@ describe("reflectionTranscript helper", () => {
       payload.endSnapshotLine,
       false,
     );
+    expect(existsSync(payload.payloadPath)).toBe(false);
 
     const paths = getReflectionTranscriptPaths(agentId, conversationId);
     const stateRaw = await readFile(paths.statePath, "utf-8");
@@ -410,7 +410,6 @@ describe("reflectionTranscript helper", () => {
     expect(payload).not.toBeNull();
     if (!payload) return;
 
-    // Two more assistant steps complete while reflection is "running".
     await appendTranscriptDeltaJsonl(agentId, conversationId, [
       { kind: "user", id: "u2", text: "second", messageId: "u2" },
       {
@@ -867,8 +866,6 @@ describe("reflectionTranscript helper", () => {
     expect(prompt).toContain("The payload path is available as the");
     expect(prompt).toContain("multi_transcript_reflection_payload");
     expect(prompt).toContain('mode: "replay"');
-    // Prompt references the $TRANSCRIPT_PATH env var (resolved via Bash),
-    // not a literal absolute path.
     expect(prompt).toContain("$TRANSCRIPT_PATH");
     expect(prompt).toContain('wc -c "$TRANSCRIPT_PATH"');
     expect(prompt).not.toContain("/tmp/transcript");

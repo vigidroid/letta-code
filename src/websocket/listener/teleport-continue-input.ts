@@ -1,12 +1,19 @@
 import type { InputTeleportContinuePayload } from "@/types/teleport-protocol";
+import {
+  afterInputCommit,
+  waitForOutput,
+} from "@/websocket/listener/state/input-output";
 import { getOrCreateProcessTransport } from "./connection";
 import {
-  commitInputDisposition,
-  reserveInputDisposition,
+  commitAdmittedInput,
+  type commitInputDisposition,
+  forgetQueuedInputDisposition,
+  reserveAdmittedInput,
   teleportInputIdentity,
 } from "./input-disposition";
 import { hasLiveAcceptedInputOwnerWithOriginatorRetirement } from "./input-disposition-ownership";
 import { rollbackInputDisposition } from "./input-disposition-rollback";
+import { withDirectInputHandoff } from "./queued-input-handoff";
 import {
   buildTeleportContinuationMessages,
   clearExpectedInboundTeleport,
@@ -21,6 +28,9 @@ import type {
   StartListenerOptions,
 } from "./types";
 
+const HANDOFF_MISMATCH =
+  "Teleport continuation does not match the expected handoff";
+
 export type AcknowledgeInput = (
   accepted: boolean,
   error?: string,
@@ -29,14 +39,6 @@ export type AcknowledgeInput = (
   mayRecreateOwner?: () => boolean,
 ) => void;
 
-/**
- * Admit one `teleport_continue` into its destination runtime.
- *
- * The teleport id is admitted in its own ledger domain, so a client message id
- * can neither mark a continuation as already-delivered nor be suppressed by
- * one. Any throw after admission releases the uncommitted reservation, keeping
- * the cloud's retry of the same teleport id admissible.
- */
 export function admitTeleportContinueInput(params: {
   listener: ListenerRuntime;
   scopedRuntime: ConversationRuntime;
@@ -44,13 +46,6 @@ export function admitTeleportContinueInput(params: {
   agentId: string;
   conversationId: string;
   payload: InputTeleportContinuePayload;
-  /**
-   * Originator super run id from the top-level frame (when present). Threaded
-   * onto the continuation so the turn finalizer can retire the run's token
-   * entry — including an entry a duplicate-branch ACK recreated from the live
-   * teleport disposition (evil-shub round 4: a recreated entry whose
-   * continuation carries no originator id is orphaned until TTL).
-   */
   originatorSuperRunId?: string;
   onStatusChange: StartListenerOptions["onStatusChange"];
   acknowledgeInput: AcknowledgeInput;
@@ -60,7 +55,7 @@ export function admitTeleportContinueInput(params: {
   ) => void;
   processIncomingMessage: typeof handleIncomingMessage;
   commitDisposition?: typeof commitInputDisposition;
-}): void {
+}): void | Promise<void> {
   const {
     listener,
     scopedRuntime,
@@ -71,35 +66,29 @@ export function admitTeleportContinueInput(params: {
     acknowledgeInput,
   } = params;
   const teleportId = payload.teleport_id;
-  if (
+  const superseded = (): boolean =>
     isInboundTeleportExpected(scopedRuntime) &&
-    scopedRuntime.expectedTeleportId !== teleportId
-  ) {
-    acknowledgeInput(
-      false,
-      "Teleport continuation does not match the expected handoff",
-    );
+    scopedRuntime.expectedTeleportId !== teleportId;
+  if (superseded()) {
+    acknowledgeInput(false, HANDOFF_MISMATCH);
     return;
   }
-  const admission = reserveInputDisposition(
+  const admission = reserveAdmittedInput(
     scopedRuntime,
     teleportInputIdentity(teleportId),
   );
   if (admission.kind === "duplicate") {
-    // Duplicate re-ack: refresh-only. The durable ledger is the authority on
-    // whether this input still has a live owner whose token entry may be
-    // recreated after a crash (a terminal tombstone must not qualify), AND
-    // the persisted continuation must carry the owner id needed to retire a
-    // recreated entry — a pre-owner-id (650eb75f) record cannot, so its
-    // duplicate fails closed and the continuation runs headerless rather
-    // than orphaning a recreated token (evil-shub round-5 P2).
-    acknowledgeInput(true, undefined, admission.disposition, "refresh", () =>
-      hasLiveAcceptedInputOwnerWithOriginatorRetirement(
-        scopedRuntime,
-        teleportInputIdentity(teleportId),
-      ),
+    return acknowledgeInput(
+      true,
+      undefined,
+      admission.disposition,
+      "refresh",
+      () =>
+        hasLiveAcceptedInputOwnerWithOriginatorRetirement(
+          scopedRuntime,
+          teleportInputIdentity(teleportId),
+        ),
     );
-    return;
   }
   if (admission.kind === "full") {
     acknowledgeInput(
@@ -145,43 +134,61 @@ export function admitTeleportContinueInput(params: {
           }
         : {}),
     };
-    if (
-      !(params.commitDisposition ?? commitInputDisposition)(
-        scopedRuntime,
-        reservation,
-        "started",
-        {
-          incoming: continuationInput,
-        },
-      )
-    ) {
-      rollbackInputDisposition(scopedRuntime, reservation);
-      acknowledgeInput(
-        false,
-        "Stable input disposition could not be persisted",
-      );
-      return;
-    }
-    clearExpectedInboundTeleport(scopedRuntime);
-    // MCP originator delivery: refresh-only, and NO recreate predicate. A
-    // teleport continuation creates no new token owner here: the disposition
-    // committed above would make a live-owner predicate vacuously true, so a
-    // token riding this frame may re-assert an existing entry but must never
-    // create one. Crash recovery does not need a hatch here: a post-crash
-    // redelivery finds the durable disposition and takes the duplicate
-    // branch, which gates recreation correctly — and the continuation's
-    // threaded mcpOriginatorSuperRunId lets its finalizer retire that
-    // recreated entry instead of orphaning it.
-    acknowledgeInput(true, undefined, "started", "refresh");
-    params.runDetachedListenerTask("teleport_continue", async () => {
-      await params.processIncomingMessage(
-        continuationInput,
-        getOrCreateProcessTransport(listener),
-        scopedRuntime,
-        params.onStatusChange,
-        connectionId,
-      );
-    });
+    const finish = (
+      committed: boolean,
+      dispatch: typeof params.runDetachedListenerTask,
+    ): void | Promise<void> => {
+      if (!committed) {
+        rollbackInputDisposition(scopedRuntime, reservation);
+        acknowledgeInput(
+          false,
+          "Stable input disposition could not be persisted",
+        );
+        return;
+      }
+      return afterInputCommit(listener, scopedRuntime.key, () => {
+        if (superseded()) {
+          if (!forgetQueuedInputDisposition(scopedRuntime, identity))
+            throw new Error("Superseded teleport input could not be withdrawn");
+          return afterInputCommit(listener, scopedRuntime.key, () =>
+            acknowledgeInput(false, HANDOFF_MISMATCH),
+          );
+        }
+        clearExpectedInboundTeleport(scopedRuntime);
+        const ack = waitForOutput(
+          acknowledgeInput(true, undefined, "started", "refresh"),
+        );
+        dispatch("teleport_continue", async () => {
+          if (ack) await ack;
+          if (listener.intentionallyClosed) return;
+          await params.processIncomingMessage(
+            continuationInput,
+            getOrCreateProcessTransport(listener),
+            scopedRuntime,
+            params.onStatusChange,
+            connectionId,
+          );
+        });
+        return ack;
+      });
+    };
+    return withDirectInputHandoff(
+      scopedRuntime,
+      reservation,
+      params.runDetachedListenerTask,
+      (dispatch) => {
+        const pending = commitAdmittedInput(
+          scopedRuntime,
+          reservation,
+          "started",
+          { incoming: continuationInput },
+          params.commitDisposition,
+        );
+        return typeof pending === "boolean"
+          ? finish(pending, dispatch)
+          : pending.then((committed) => finish(committed, dispatch));
+      },
+    );
   } catch (error) {
     rollbackInputDisposition(scopedRuntime, reservation);
     throw error;

@@ -1,7 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { execBounded } from "@/utils/bounded-process";
 
 export interface GitContextSnapshot {
   isGitRepo: boolean;
@@ -14,50 +11,44 @@ export interface GitContextSnapshot {
 export interface GatherGitContextOptions {
   cwd?: string;
   recentCommitLimit?: number;
-  /**
-   * Git log format string passed to `git log --format=...`.
-   * If omitted, uses `git log --oneline`.
-   */
   recentCommitFormat?: string;
   statusLineLimit?: number;
+  timeoutMs?: number;
 }
 
-function runGit(args: string[], cwd: string): string | null {
-  try {
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-    }).trim();
-  } catch {
-    return null;
-  }
-}
-
-// A git child that never exits (lock contention, a stalled network filesystem,
-// a credential prompt) would otherwise hang every caller sharing its promise,
-// including listener startup.
 const GIT_ASYNC_TIMEOUT_MS = 10_000;
 
-async function runGitAsync(
+const pendingGit = new Map<string, Promise<string | null>>();
+
+function runGitAsync(
   args: string[],
   cwd: string,
-  timeoutMs: number,
+  timeoutMs = GIT_ASYNC_TIMEOUT_MS,
+): Promise<string | null> {
+  const key = JSON.stringify([cwd, args, timeoutMs]);
+  const pending = pendingGit.get(key);
+  if (pending) return pending;
+  const result = readGit(args, cwd, timeoutMs).finally(() =>
+    pendingGit.delete(key),
+  );
+  pendingGit.set(key, result);
+  return result;
+}
+
+async function readGit(
+  args: string[],
+  cwd: string,
+  timeoutMs = GIT_ASYNC_TIMEOUT_MS,
 ): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
+    const { stdout } = await execBounded("git", args, {
       cwd,
-      encoding: "utf-8",
-      windowsHide: true,
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
+      timeoutMs,
+      maxBuffer: 1024 ** 2,
     });
     return stdout.trim();
   } catch (error) {
-    // Node sets `killed` when it killed the child for exceeding the timeout.
-    // An ordinary non-zero git exit still means "no value".
-    if ((error as { killed?: boolean } | null)?.killed) {
+    if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
       throw new Error(`git ${args[0] ?? ""} timed out after ${timeoutMs}ms`);
     }
     return null;
@@ -88,13 +79,15 @@ function formatGitUser(
   return name || email;
 }
 
-export function gatherGitContextSnapshot(
+export async function gatherGitContextSnapshot(
   options: GatherGitContextOptions = {},
-): GitContextSnapshot {
+): Promise<GitContextSnapshot> {
   const cwd = options.cwd ?? process.cwd();
   const recentCommitLimit = options.recentCommitLimit ?? 3;
 
-  if (!runGit(["rev-parse", "--git-dir"], cwd)) {
+  const git = (args: string[]) =>
+    runGitAsync(args, cwd, options.timeoutMs).catch(() => null);
+  if (!(await git(["rev-parse", "--git-dir"]))) {
     return {
       isGitRepo: false,
       branch: null,
@@ -104,30 +97,25 @@ export function gatherGitContextSnapshot(
     };
   }
 
-  const branch = runGit(["branch", "--show-current"], cwd);
-
-  const fullStatus = runGit(["status", "--short"], cwd);
+  const branch = await git(["branch", "--show-current"]);
+  const fullStatus = await git(["status", "--short"]);
   const status =
     typeof fullStatus === "string" && options.statusLineLimit
       ? truncateLines(fullStatus, options.statusLineLimit)
       : fullStatus;
-
-  const recentCommits = options.recentCommitFormat
-    ? runGit(
-        [
-          "log",
-          `--format=${options.recentCommitFormat}`,
-          "-n",
-          String(recentCommitLimit),
-        ],
-        cwd,
-      )
-    : runGit(["log", "--oneline", "-n", String(recentCommitLimit)], cwd);
-
-  const userConfig = runGit(
-    ["config", "--get-regexp", "^user\\.(name|email)$"],
-    cwd,
-  );
+  const recentCommits = await git([
+    "log",
+    options.recentCommitFormat
+      ? `--format=${options.recentCommitFormat}`
+      : "--oneline",
+    "-n",
+    String(recentCommitLimit),
+  ]);
+  const userConfig = await git([
+    "config",
+    "--get-regexp",
+    "^user\\.(name|email)$",
+  ]);
   let userName: string | null = null;
   let userEmail: string | null = null;
   if (userConfig) {
@@ -149,21 +137,11 @@ export function gatherGitContextSnapshot(
   };
 }
 
-// ─────────────────────────────────────────────────
-//  Lightweight git context for DeviceStatus
-// ─────────────────────────────────────────────────
-
 export interface LightGitContext {
   branch: string | null;
   recent_branches: string[];
 }
 
-/**
- * Get a lightweight git context suitable for the DeviceStatus payload.
- * Fast: only runs `git branch --show-current` and `git branch --sort=-committerdate`.
- * Returns null if the cwd is not inside a git repo. Rejects (after killing the
- * child) if any git command runs longer than `timeoutMs`.
- */
 export async function getGitContextAsync(
   cwd: string,
   options: { timeoutMs?: number } = {},
@@ -179,7 +157,6 @@ export async function getGitContextAsync(
     timeoutMs,
   );
 
-  // Get up to 11 local branches sorted by most recent commit (10 + current)
   const branchList = await runGitAsync(
     [
       "branch",

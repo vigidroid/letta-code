@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { apiRequest } from "./request";
+import { setTimeout as delay } from "node:timers/promises";
+import { ApiRequestError, apiRequest } from "./request";
 
 export interface EnvironmentMetadata {
   os?: string;
@@ -9,11 +10,9 @@ export interface EnvironmentMetadata {
   workingDirectory?: string;
   gitBranch?: string;
   supported_commands?: string[];
-  /** Accepts `launch_subagent` with `notify: "caller"`. */
   launch_subagent_notify_caller?: boolean;
-  /** Prepares external-worker fork history on the destination filesystem. */
+  launch_subagent_reasoning_effort?: boolean;
   external_fork_context?: boolean;
-  /** Supports steering and stopping remote external subagents. */
   subagent_message?: boolean;
   [key: string]: unknown;
 }
@@ -53,6 +52,7 @@ export interface SendEnvironmentMessageResponse {
 }
 
 export interface CreateAgentSandboxResponse {
+  resumed?: boolean;
   sandboxId: string;
   deviceId: string;
   connectionName: string;
@@ -95,18 +95,122 @@ export async function getEnvironmentConnection(
   );
 }
 
+export const SUBAGENT_CLOUD_OPTIONS_ENV = "LETTA_SUBAGENT_CLOUD_OPTIONS";
+
+export interface AgentSandboxOptions {
+  githubRepositories?: Array<{ owner: string; repo: string; commit?: string }>;
+  sandboxSize?: "regular" | "large" | "xlarge";
+}
+
+export class WorkerSandboxExpiredError extends Error {
+  constructor() {
+    super(
+      "The worker's cloud sandbox expired and was deleted. Launch a new worker with Agent.",
+    );
+  }
+}
+
+export class CloudSandboxAccessDeniedError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    cause: ApiRequestError,
+  ) {
+    super(message, { cause });
+    this.name = "CloudSandboxAccessDeniedError";
+  }
+}
+
+const SANDBOX_ACCESS_DENIAL_CODES = new Set([
+  "SANDBOX_SIZE_CHOICE_DISABLED",
+  "CLOUD_SANDBOX_DISABLED",
+  "CLOUD_SANDBOX_NOT_INCLUDED",
+]);
+
+function getSandboxAccessDeniedError(
+  error: unknown,
+): CloudSandboxAccessDeniedError | undefined {
+  if (!(error instanceof ApiRequestError) || error.status !== 403)
+    return undefined;
+  try {
+    const body = JSON.parse(error.responseText) as {
+      errorCode?: unknown;
+      code?: unknown;
+      message?: unknown;
+    } | null;
+    const code = body?.errorCode ?? body?.code;
+    if (typeof code === "string" && SANDBOX_ACCESS_DENIAL_CODES.has(code)) {
+      return new CloudSandboxAccessDeniedError(
+        code,
+        typeof body?.message === "string" ? body.message : error.message,
+        error,
+      );
+    }
+  } catch {}
+  return undefined;
+}
+
+function isSandboxExpiredResponse(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false;
+  if (error.status === 410) return true;
+  try {
+    return JSON.parse(error.responseText)?.code === "SANDBOX_EXPIRED";
+  } catch {
+    return false;
+  }
+}
+
+const SANDBOX_CREATE_RETRY_STATUSES = new Set([502, 503, 504, 520, 522, 523]);
+
 export async function createAgentSandbox(
   agentId: string,
-  options: { conversationId?: string } = {},
+  options: AgentSandboxOptions & {
+    conversationId?: string;
+    resumeOnly?: boolean;
+    retryDelay?: (ms: number) => Promise<void>;
+  } = {},
   request: typeof apiRequest = apiRequest,
 ): Promise<CreateAgentSandboxResponse> {
   const conversationId =
     options.conversationId === "default" ? undefined : options.conversationId;
-  return request<CreateAgentSandboxResponse>(
-    "POST",
-    `/v1/agents/${encodeURIComponent(agentId)}/sandboxes`,
-    conversationId ? { conversationId } : {},
-  );
+  const path = `/v1/agents/${encodeURIComponent(agentId)}/sandboxes`;
+  const body = {
+    ...(conversationId && { conversationId }),
+    ...(options.resumeOnly && { resumeOnly: true }),
+    ...(options.githubRepositories !== undefined && {
+      githubRepositories: options.githubRepositories,
+    }),
+    ...(options.sandboxSize !== undefined && {
+      sandboxSize: options.sandboxSize,
+    }),
+  };
+  const retryDelay = options.retryDelay ?? delay;
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const sandbox = await request<CreateAgentSandboxResponse>(
+        "POST",
+        path,
+        body,
+      );
+      if (options.resumeOnly && sandbox.resumed === false)
+        throw new WorkerSandboxExpiredError();
+      return sandbox;
+    } catch (error) {
+      if (options.resumeOnly && isSandboxExpiredResponse(error))
+        throw new WorkerSandboxExpiredError();
+      const accessDenied = getSandboxAccessDeniedError(error);
+      if (accessDenied) throw accessDenied;
+      if (
+        attempt >= 2 ||
+        !(error instanceof ApiRequestError) ||
+        !SANDBOX_CREATE_RETRY_STATUSES.has(error.status)
+      ) {
+        throw error;
+      }
+    }
+    await retryDelay(1_000 * 2 ** attempt);
+  }
 }
 
 export function isEnvironmentOnline(
@@ -160,7 +264,6 @@ export async function resolveDesktopEnvironmentConnectionId(
   return { connectionId: environment.connectionId, environment };
 }
 
-/** Whether a computer selector names this environment by connection id, id, device id, or name. */
 export function environmentMatchesSelector(
   environment: EnvironmentConnection,
   selector: string,
@@ -174,16 +277,34 @@ export function environmentMatchesSelector(
 }
 
 export class ComputerResolutionError extends Error {
+  readonly httpStatus: number | undefined;
+
   constructor(
     public readonly code:
       | "computer_selector_empty"
       | "computer_not_found"
       | "computer_offline"
-      | "computer_ambiguous",
+      | "computer_ambiguous"
+      | "cloud_conversation_create_failed"
+      | "cloud_sandbox_create_failed"
+      | "cloud_sandbox_register_timeout"
+      | "cloud_sandbox_online_timeout",
     message: string,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
     this.name = "ComputerResolutionError";
+    if (cause && typeof cause === "object" && "status" in cause) {
+      const status = cause.status;
+      if (
+        typeof status === "number" &&
+        Number.isInteger(status) &&
+        status >= 400 &&
+        status <= 599
+      ) {
+        this.httpStatus = status;
+      }
+    }
   }
 }
 
@@ -228,8 +349,6 @@ export async function resolveEnvironmentConnectionId(
     );
   }
 
-  // Multiple listeners for one device are not multiple computers. Match the
-  // picker by preferring the online listener with the most recent activity.
   onlineMatches.sort(
     (a, b) =>
       Math.max(b.lastHeartbeat ?? 0, b.lastSeenAt) -
@@ -251,18 +370,34 @@ export async function resolveEnvironmentConnectionId(
 
 export async function resolveAgentSandboxConnectionId(
   agentId: string,
-  options: {
+  options: AgentSandboxOptions & {
     conversationId?: string;
+    resumeOnly?: boolean;
     timeoutMs?: number;
     pollIntervalMs?: number;
+    retryDelay?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<{ connectionId: string; environment: EnvironmentConnection }> {
   const timeoutMs = options.timeoutMs ?? 3 * 60_000;
   const pollIntervalMs = options.pollIntervalMs ?? 2_000;
-  const sandbox = await createAgentSandbox(agentId, {
-    conversationId: options.conversationId,
-  });
-  const deviceId = sandbox.deviceId || `sandbox-${agentId}`;
+  let deviceId: string;
+  let connectionName: string;
+  try {
+    const sandbox = await createAgentSandbox(agentId, options);
+    deviceId = sandbox.deviceId || `sandbox-${agentId}`;
+    connectionName = sandbox.connectionName;
+  } catch (error) {
+    if (
+      error instanceof WorkerSandboxExpiredError ||
+      error instanceof CloudSandboxAccessDeniedError
+    )
+      throw error;
+    throw new ComputerResolutionError(
+      "cloud_sandbox_create_failed",
+      error instanceof Error ? error.message : String(error),
+      error,
+    );
+  }
   const deadline = Date.now() + timeoutMs;
   let lastEnvironment: EnvironmentConnection | null = null;
   let lastError: unknown = null;
@@ -281,13 +416,17 @@ export async function resolveAgentSandboxConnectionId(
   }
 
   if (lastEnvironment) {
-    throw new Error(
-      `Timed out waiting for cloud sandbox ${sandbox.connectionName} to come online. Last status: ${describeEnvironment(lastEnvironment)}`,
+    throw new ComputerResolutionError(
+      "cloud_sandbox_online_timeout",
+      `Timed out waiting for cloud sandbox ${connectionName} to come online. Last status: ${describeEnvironment(lastEnvironment)}`,
+      lastError,
     );
   }
 
-  throw new Error(
-    `Timed out waiting for cloud sandbox ${sandbox.connectionName} to register${lastError instanceof Error ? `: ${lastError.message}` : ""}`,
+  throw new ComputerResolutionError(
+    "cloud_sandbox_register_timeout",
+    `Timed out waiting for cloud sandbox ${connectionName} to register${lastError instanceof Error ? `: ${lastError.message}` : ""}`,
+    lastError,
   );
 }
 
@@ -325,10 +464,6 @@ export function getTeleportStatus(
   );
 }
 
-/**
- * Submit a teleport request to Cloud. Returns immediately after the 202
- * acceptance — the harness owns polling/yield after this returns.
- */
 export async function teleportToEnvironment(
   agentId: string,
   conversationId: string,

@@ -3,8 +3,8 @@ import { apiRequest } from "./request";
 export interface ForkConversationOptions {
   agentId?: string;
   hidden?: boolean;
+  tags?: string[];
   messageId?: string;
-  /** Extra headers forwarded on the request (e.g. acting-user echo). */
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
@@ -35,7 +35,7 @@ export async function forkConversation(
   return apiRequest<{ id: string }>(
     "POST",
     `/v1/conversations/${encodeURIComponent(conversationId)}/fork`,
-    undefined,
+    options.tags ? { tags: options.tags } : undefined,
     {
       query,
       ...(options.headers ? { headers: options.headers } : {}),
@@ -58,7 +58,7 @@ export async function updateConversationDescription(
 export async function summarizeConversation(
   conversationId: string,
   body: SummarizeConversationBody,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; actingUserId?: string | null } = {},
 ): Promise<{ summary: string }> {
   return apiRequest<{ summary: string }>(
     "POST",

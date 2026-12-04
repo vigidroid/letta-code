@@ -3,10 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
-import * as repositorySync from "@/agent/attached-repository-git-sync";
+import * as memoryPostTurnSync from "@/agent/memory-post-turn-sync";
 import { __testSetBackend } from "@/backend";
 import { LocalBackend } from "@/backend/local/local-backend";
 import { settingsManager } from "@/settings-manager";
+import type { InputCommand } from "@/types/input-command";
 import type { WsProtocolMessage } from "@/types/protocol_v2";
 import {
   markListenerConnectionInitialized,
@@ -21,7 +22,7 @@ import { setActiveRuntime } from "./runtime";
 import { handleIncomingMessage } from "./turn";
 import type { StartListenerOptions } from "./types";
 
-test("queued input cannot report completion before its first model request", async () => {
+test("a 5 MiB initial input reaches the model before completion with a bounded display echo", async () => {
   const storageDir = await mkdtemp(join(tmpdir(), "queue-start-completion-"));
   const backend = new LocalBackend({
     storageDir,
@@ -29,9 +30,9 @@ test("queued input cannot report completion before its first model request", asy
     memfsEnabled: false,
   });
   const sync = spyOn(
-    repositorySync,
-    "syncPendingAttachedRepositoryCommitsAfterTurn",
-  ).mockResolvedValue({ results: [] });
+    memoryPostTurnSync,
+    "syncAttachedRepositoriesAfterTurn",
+  ).mockResolvedValue([]);
   let releaseRequest!: () => void;
   const requestBlocked = new Promise<void>((resolve) => {
     releaseRequest = resolve;
@@ -50,11 +51,10 @@ test("queued input cannot report completion before its first model request", asy
     return createStream(...args);
   });
   const frames: WsProtocolMessage[] = [];
+  const content = "x".repeat(5 * 1024 * 1024);
   let echoed = false;
   let prematureCompletion = false;
   let requestFinished = false;
-  // Remote listeners have a subscribed WebSocket; no local transport or HTTP
-  // processOwnedTurn exemption participates in this turn.
   const socket = {
     readyState: WebSocket.OPEN,
     bufferedAmount: 0,
@@ -67,9 +67,6 @@ test("queued input cannot report completion before its first model request", asy
       ) {
         echoed = true;
       }
-      // A user echo is delivery evidence. An idle frame after that echo tells
-      // a remote consumer that the accepted turn has finished, even if there
-      // has never been a model run to correlate with it.
       if (
         echoed &&
         frame.type === "update_loop_status" &&
@@ -119,26 +116,28 @@ test("queued input cannot report completion before its first model request", asy
       agent_id: agent.id,
       conversation_id: conversation.id,
     });
+    const frame: InputCommand = {
+      type: "input",
+      request_id: "queue-start-input",
+      runtime: { agent_id: agent.id, conversation_id: conversation.id },
+      payload: {
+        kind: "create_message",
+        messages: [
+          {
+            role: "user",
+            content,
+            client_message_id: "cm-queue-start",
+          },
+        ],
+      },
+    };
     await routeInputFrame({
       runtime: listener,
       socket,
       connectionId: options.connectionId,
       opts: options,
-      parsed: {
-        type: "input",
-        request_id: "queue-start-input",
-        runtime: { agent_id: agent.id, conversation_id: conversation.id },
-        payload: {
-          kind: "create_message",
-          messages: [
-            {
-              role: "user",
-              content: "hello",
-              client_message_id: "cm-queue-start",
-            },
-          ],
-        },
-      },
+      parsed: frame,
+      frameBytes: Buffer.byteLength(JSON.stringify(frame)),
       processQueuedTurn: createConnectionTurnProcessor(listener),
       getOrCreateScopedRuntime,
       handleApprovalResponseInput: async () => false,
@@ -164,7 +163,32 @@ test("queued input cannot report completion before its first model request", asy
         disposition: "queued",
       }),
     );
+    expect(frames).toContainEqual(
+      expect.objectContaining({
+        type: "update_queue",
+        queue: [
+          expect.objectContaining({ client_message_id: "cm-queue-start" }),
+        ],
+      }),
+    );
     expect(echoed).toBe(true);
+    expect(
+      frames.some((frame) =>
+        JSON.stringify(frame).includes("Outbound capacity exceeded"),
+      ),
+    ).toBe(false);
+    const echo = frames.find(
+      (frame) =>
+        frame.type === "stream_delta" &&
+        frame.delta.message_type === "user_message",
+    );
+    expect(echo).toMatchObject({ delta: { otid: "cm-queue-start" } });
+    expect(Buffer.byteLength(JSON.stringify(echo))).toBeLessThan(
+      4 * 1024 * 1024,
+    );
+    expect(
+      JSON.stringify(request.mock.calls[0]?.[1]?.messages).includes(content),
+    ).toBe(true);
     expect(prematureCompletion).toBe(false);
     expect(request).toHaveBeenCalledTimes(1);
     expect(runtime.turnLifecycle.kind).toBe("active");
@@ -178,6 +202,12 @@ test("queued input cannot report completion before its first model request", asy
     releaseRequest();
     await processing;
     expect(runtime.turnLifecycle.kind).toBe("idle");
+    expect(frames).toContainEqual(
+      expect.objectContaining({
+        type: "turn_finished",
+        stop_reason: "end_turn",
+      }),
+    );
     expect(frames).toContainEqual(
       expect.objectContaining({
         type: "update_loop_status",

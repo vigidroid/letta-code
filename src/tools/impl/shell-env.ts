@@ -1,10 +1,14 @@
-/**
- * Shell environment utilities
- * Provides enhanced environment variables for shell execution,
- * including bundled tools like ripgrep in PATH and Letta context for skill scripts.
- */
-
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import {
+  access,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -24,38 +28,36 @@ import {
   warmOrganizationId,
 } from "@/agent/organization-id";
 import { resolveDetachedSubagentEnvAgentId } from "@/agent/subagents/ephemeral-subagent";
-import { getDesktopAccessToken } from "@/auth/desktop-credentials";
-import { peekOrgAccessToken } from "@/auth/org-credentials-session";
+import { peekSessionAccessToken } from "@/auth/org-credentials-session";
 import { getServerUrl } from "@/backend/api/server-url";
 import { isLocalBackendMemfsDisabledForProcess } from "@/backend/local/paths";
 import {
   getCurrentWorkingDirectory,
   getRuntimeActingUserId,
   getRuntimeContext,
+  getRuntimeSessionSource,
 } from "@/runtime-context";
 import { getRuntimeExecutionEnv } from "@/runtime-execution-settings";
 import { settingsManager } from "@/settings-manager";
 import { resolveGlobalConfigDir } from "@/utils/settings-path";
+import { singleFlight, waitWithSignal } from "@/utils/single-flight";
 import { LISTENER_CONNECTION_ENV } from "@/utils/subagent-launch-marker";
+import { applyMemoryGitIdentityEnv } from "./memory-git-identity";
 import { getRipgrepBinDir } from "./ripgrep-manager.js";
 
-/**
- * Get the node_modules directory containing this package's dependencies.
- * Skill scripts use createRequire with NODE_PATH to resolve dependencies.
- */
 function getPackageNodeModulesDir(): string | undefined {
   try {
     const __filename = fileURLToPath(import.meta.url);
     const require = createRequire(__filename);
-    // Find where letta-client is installed
     const clientPath = require.resolve("@letta-ai/letta-client");
-    // Extract node_modules path: /a/b/node_modules/@letta-ai/letta-client/... -> /a/b/node_modules
     const match = clientPath.match(/^(.+[/\\]node_modules)[/\\]/);
     return match ? match[1] : undefined;
   } catch {
     return undefined;
   }
 }
+
+const packageNodeModulesDir = getPackageNodeModulesDir();
 
 function shellPathDelimiter(): string {
   return process.platform === "win32" ? ";" : path.delimiter;
@@ -96,9 +98,7 @@ function parseInvocationArgs(raw: string | undefined): string[] {
     ) {
       return parsed;
     }
-  } catch {
-    // Ignore malformed JSON and fall back to empty args.
-  }
+  } catch {}
   return [];
 }
 
@@ -139,6 +139,13 @@ export function resolveLettaInvocation(
   }
 
   const scriptPath = argv[1] || "";
+  if (argv[0] === execPath && /(?:^|[/\\])letta\.js$/.test(scriptPath)) {
+    return {
+      command: execPath,
+      args: [resolveEntryScriptPath(scriptPath, cwd)],
+    };
+  }
+
   if (scriptPath && isDevLettaEntryScript(scriptPath, cwd)) {
     const resolvedScriptPath = resolveEntryScriptPath(scriptPath, cwd);
     const runtimeName = path.basename(execPath).toLowerCase();
@@ -168,10 +175,6 @@ function shellEscape(arg: string): string {
 const SHELL_SHIM_DIR_NAME = "letta-code-shell-shim";
 
 export function getLettaShimDir(env: NodeJS.ProcessEnv = process.env): string {
-  // Subagents with the memory-subagent profile run under a write-restricted filesystem sandbox. The
-  // default OS temp dir is intentionally not writable there, so keep the shim in
-  // harness state when already sandboxed. `~/.letta` is writable in that profile,
-  // while the cross-agent memory subtrees inside it remain masked.
   if (env.LETTA_SANDBOX) {
     return path.join(resolveGlobalConfigDir(env), SHELL_SHIM_DIR_NAME);
   }
@@ -179,46 +182,83 @@ export function getLettaShimDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(tmpdir(), SHELL_SHIM_DIR_NAME);
 }
 
-export function ensureLettaShimDir(
+const pendingShims = new Map<string, Promise<string>>();
+let installedShim: { file: string; stamp: string } | undefined;
+
+async function shimStamp(file: string): Promise<string> {
+  if (process.platform !== "win32") await access(file, constants.X_OK);
+  const info = await stat(file, { bigint: true });
+  return [
+    info.dev,
+    info.ino,
+    info.mode,
+    info.mtimeNs,
+    info.ctimeNs,
+    info.size,
+  ].join(":");
+}
+
+async function publishShim(
+  shimDir: string,
+  file: string,
+  content: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const stamp = await shimStamp(file).catch(() => "");
+  if (installedShim?.file === file && installedShim.stamp === stamp)
+    return shimDir;
+  if (
+    stamp &&
+    (await readFile(file, { encoding: "utf8", signal }).catch(() => null)) ===
+      content
+  ) {
+    installedShim = { file, stamp };
+    return shimDir;
+  }
+  await mkdir(shimDir, { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, content, { flag: "wx", mode: 0o755, signal });
+    const newStamp = await shimStamp(temporary);
+    signal.throwIfAborted();
+    await rename(temporary, file);
+    installedShim = { file, stamp: newStamp };
+    return shimDir;
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function ensureLettaShimDir(
   invocation: LettaInvocation,
   electronExecPath: string | undefined = process.versions.electron
     ? process.execPath
     : undefined,
-): string | null {
+): Promise<string | null> {
   if (!invocation.command) return null;
 
-  const shimDir = getLettaShimDir();
-  mkdirSync(shimDir, { recursive: true });
-
-  if (process.platform === "win32") {
-    const cmdPath = path.join(shimDir, "letta.cmd");
-    const quotedCommand = `"${invocation.command.replaceAll('"', '""')}"`;
-    const quotedArgs = invocation.args
-      .map((arg) => `"${arg.replaceAll('"', '""')}"`)
+  const win = process.platform === "win32";
+  let content: string;
+  if (win) {
+    const quote = (arg: string) => `"${arg.replaceAll('"', '""')}"`;
+    content = `@echo off\r\n${quote(invocation.command)} ${invocation.args.map(quote).join(" ")} %*\r\n`;
+  } else {
+    const command = [invocation.command, ...invocation.args]
+      .map(shellEscape)
       .join(" ");
-    writeFileSync(
-      cmdPath,
-      `@echo off\r\n${quotedCommand} ${quotedArgs} %*\r\n`,
-    );
-    return shimDir;
+    const electronEnv =
+      invocation.command === electronExecPath
+        ? "export ELECTRON_RUN_AS_NODE=1\n"
+        : "";
+    content = `#!/bin/sh\n${electronEnv}exec ${command} "$@"\n`;
   }
-
-  const shimPath = path.join(shimDir, "letta");
-  const commandWithArgs = [invocation.command, ...invocation.args]
-    .map(shellEscape)
-    .join(" ");
-  // Electron needs this when launched from a fresh shell that did not inherit
-  // Desktop's environment. Do not add it for ordinary Node/Bun launchers.
-  const electronEnv =
-    electronExecPath && invocation.command === electronExecPath
-      ? "export ELECTRON_RUN_AS_NODE=1\n"
-      : "";
-  writeFileSync(
-    shimPath,
-    `#!/bin/sh\n${electronEnv}exec ${commandWithArgs} "$@"\n`,
-    { mode: 0o755 },
-  );
-  return shimDir;
+  const digest = createHash("sha256").update(content).digest("hex");
+  const shimDir = path.join(getLettaShimDir(), digest);
+  const file = path.join(shimDir, win ? "letta.cmd" : "letta");
+  return singleFlight(pendingShims, file, () => {
+    const signal = AbortSignal.timeout(5000);
+    return waitWithSignal(publishShim(shimDir, file, content, signal), signal);
+  });
 }
 
 const LETTA_CLOUD_MEMFS_GIT_BASE_URL = "https://api.letta.com";
@@ -241,10 +281,6 @@ function trimBaseUrl(value: string): string {
 }
 
 function getShellMemfsBaseUrl(env: NodeJS.ProcessEnv): string {
-  // Use the shell environment as the source of truth for command execution.
-  // This keeps Desktop's transient LETTA_BASE_URL proxy from affecting the
-  // canonical MemFS git remote, while still allowing an explicit MemFS base
-  // override to opt out of the Cloud rewrite.
   return env.LETTA_MEMFS_BASE_URL || LETTA_CLOUD_MEMFS_GIT_BASE_URL;
 }
 
@@ -288,6 +324,13 @@ function appendGitConfigEnv(
   env.GIT_CONFIG_COUNT = String(count + 1);
 }
 
+function applyNonInteractiveGitPromptEnv(env: NodeJS.ProcessEnv): void {
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GCM_INTERACTIVE = "never";
+  env.GIT_ASKPASS = "";
+  env.SSH_ASKPASS = "";
+}
+
 function applyMemfsGitProxyEnv(env: NodeJS.ProcessEnv): void {
   const rewrite = getShellMemfsGitProxyRewriteConfig(env);
   if (!rewrite) {
@@ -295,10 +338,32 @@ function applyMemfsGitProxyEnv(env: NodeJS.ProcessEnv): void {
   }
 
   appendGitConfigEnv(env, rewrite.configKey, rewrite.configValue);
-  env.GIT_TERMINAL_PROMPT = "0";
-  env.GCM_INTERACTIVE = "never";
-  env.GIT_ASKPASS = "";
-  env.SSH_ASKPASS = "";
+  appendGitConfigEnv(env, `credential.${rewrite.proxyPrefix}.helper`, "");
+  applyNonInteractiveGitPromptEnv(env);
+}
+
+function applySessionMemfsGitAuthEnv(
+  env: NodeJS.ProcessEnv,
+  sessionAccessToken: string,
+): void {
+  const memfsPrefix = `${trimBaseUrl(getShellMemfsBaseUrl(env))}/v1/git/`;
+  const encoded = Buffer.from(`letta:${sessionAccessToken}`).toString("base64");
+  const headerValue = `Authorization: Basic ${encoded}`;
+
+  appendGitConfigEnv(env, `credential.${memfsPrefix}.helper`, "");
+  appendGitConfigEnv(env, `http.${memfsPrefix}.extraHeader`, headerValue);
+
+  const rewrite = getShellMemfsGitProxyRewriteConfig(env);
+  if (rewrite) {
+    appendGitConfigEnv(env, `credential.${rewrite.proxyPrefix}.helper`, "");
+    appendGitConfigEnv(
+      env,
+      `http.${rewrite.proxyPrefix}.extraHeader`,
+      headerValue,
+    );
+  }
+
+  applyNonInteractiveGitPromptEnv(env);
 }
 
 function isHostedMemfsBackendRequested(env: NodeJS.ProcessEnv): boolean {
@@ -325,17 +390,17 @@ function applyHostedMemfsGitHeaderEnv(env: NodeJS.ProcessEnv): void {
   }
 }
 
-/**
- * Get enhanced environment variables for shell execution.
- * Includes bundled tools (like ripgrep) in PATH and Letta context for skill scripts.
- */
-export function getShellEnv(): NodeJS.ProcessEnv {
+export async function getShellEnv(
+  signal?: AbortSignal,
+  cwd = getCurrentWorkingDirectory(),
+): Promise<NodeJS.ProcessEnv> {
+  signal?.throwIfAborted();
   const executionEnv = getRuntimeExecutionEnv(
     process.env,
     getRuntimeContext()?.executionSettings,
   );
   const env = { ...executionEnv };
-  const sessionAccessToken = peekOrgAccessToken() ?? getDesktopAccessToken();
+  const sessionAccessToken = peekSessionAccessToken();
   if (sessionAccessToken) env.LETTA_API_KEY = sessionAccessToken;
   const pathKey =
     Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
@@ -345,14 +410,18 @@ export function getShellEnv(): NodeJS.ProcessEnv {
   if (lettaInvocation) {
     env.LETTA_CODE_BIN = lettaInvocation.command;
     env[LETTA_BIN_ARGS_ENV] = JSON.stringify(lettaInvocation.args);
-    const shimDir = ensureLettaShimDir(lettaInvocation);
+    const shim = ensureLettaShimDir(lettaInvocation);
+    const shimDir = await (signal ? waitWithSignal(shim, signal) : shim);
     if (shimDir) {
       pathPrefixes.push(shimDir);
     }
   }
 
-  // Add ripgrep bin directory to PATH if available
-  const rgBinDir = getRipgrepBinDir();
+  const rgBinDir = await getRipgrepBinDir({
+    env: executionEnv,
+    cwd,
+    signal,
+  });
   if (rgBinDir) {
     pathPrefixes.push(rgBinDir);
   }
@@ -366,14 +435,13 @@ export function getShellEnv(): NodeJS.ProcessEnv {
 
   env.USER_CWD = getCurrentWorkingDirectory();
 
-  // Commands started by a listener turn must inherit that listener's registered
-  // device identity, not a stale installation id from the child CLI settings.
+  const sessionSource = getRuntimeSessionSource();
+  if (sessionSource) env.LETTA_RUNTIME_SESSION_SOURCE = sessionSource;
+  else delete env.LETTA_RUNTIME_SESSION_SOURCE;
   const environmentDeviceId = getRuntimeContext()?.environmentDeviceId?.trim();
   if (environmentDeviceId) {
     env.LETTA_RUNTIME_ENVIRONMENT_DEVICE_ID = environmentDeviceId;
   }
-  // Expose the signed-in organization when known. Never block on resolving it:
-  // the first shell may miss it while the cached one-shot lookup warms up.
   if (!env.LETTA_ORGANIZATION_ID?.trim()) {
     const organizationId = peekOrganizationId();
     if (organizationId) {
@@ -393,17 +461,13 @@ export function getShellEnv(): NodeJS.ProcessEnv {
     delete env[ACTING_USER_ID_ENV];
   }
 
-  // Add Letta context for skill scripts.
-  // Prefer explicit agent context, but fall back to inherited env values.
   let agentId: string | undefined;
   try {
     const resolvedAgentId = getCurrentAgentId();
     if (typeof resolvedAgentId === "string" && resolvedAgentId.trim()) {
       agentId = resolvedAgentId.trim();
     }
-  } catch {
-    // Context not set yet (e.g., during startup), try env fallback below.
-  }
+  } catch {}
 
   if (!agentId) {
     const fallbackAgentId = env.AGENT_ID || env.LETTA_AGENT_ID;
@@ -413,8 +477,6 @@ export function getShellEnv(): NodeJS.ProcessEnv {
   }
 
   if (agentId) {
-    // A detached subagent conversation has no agent of its own; expose the
-    // parent agent it runs under rather than the conversation ID.
     const exportedAgentId =
       resolveDetachedSubagentEnvAgentId(agentId, executionEnv) ?? agentId;
     env.LETTA_AGENT_ID = exportedAgentId;
@@ -463,13 +525,6 @@ export function getShellEnv(): NodeJS.ProcessEnv {
                   ),
               )
             : false;
-        // An EXPLICIT memory scope (LETTA_MEMORY_DIR_EXPLICIT=1, set by a
-        // launcher that deliberately points this session's memory at an
-        // isolated copy — e.g. an SDK dream batch's memfs clone) is honored
-        // when it lies outside the agents' memory store: such a path cannot
-        // be another agent's memory, which is what this guard protects.
-        // Without the marker, a non-parent-scoped inherited value is treated
-        // as stale leakage and stripped, as before.
         const inheritedMemoryExplicit =
           process.env.LETTA_MEMORY_DIR_EXPLICIT === "1";
         const memoryStoreDir = path.dirname(
@@ -491,23 +546,39 @@ export function getShellEnv(): NodeJS.ProcessEnv {
           env.MEMORY_DIR = inheritedMemoryDir;
           env.LETTA_MEMORY_DIR = inheritedLettaMemoryDir || inheritedMemoryDir;
         } else {
-          // Clear inherited/stale memory-dir vars for non-memfs agents.
           delete env.LETTA_MEMORY_DIR;
           delete env.MEMORY_DIR;
         }
       }
-    } catch {
-      // Settings may not be initialized in tests/startup; preserve inherited values.
+    } catch {}
+
+    const memoryIdentityDirs: string[] = [];
+    if (env.MEMORY_DIR) {
+      memoryIdentityDirs.push(env.MEMORY_DIR);
+    }
+    const parentAgentIdForGit = executionEnv.LETTA_PARENT_AGENT_ID?.trim();
+    if (parentAgentIdForGit) {
+      try {
+        memoryIdentityDirs.push(
+          getScopedMemoryFilesystemRoot(parentAgentIdForGit),
+        );
+      } catch {}
+    }
+    if (memoryIdentityDirs.length > 0) {
+      applyMemoryGitIdentityEnv({
+        env,
+        authorName: agentName || exportedAgentId,
+        authorEmail: `${exportedAgentId}@letta.com`,
+        memoryDirs: memoryIdentityDirs,
+        appendGitConfig: appendGitConfigEnv,
+      });
     }
   }
-  // Inject conversation ID if available
   let convId: string | undefined;
   try {
     const resolved = getConversationId();
     if (resolved) convId = resolved;
-  } catch {
-    // Not set yet
-  }
+  } catch {}
   if (!convId) {
     const fallback = env.LETTA_CONVERSATION_ID;
     if (typeof fallback === "string" && fallback.trim()) {
@@ -519,7 +590,6 @@ export function getShellEnv(): NodeJS.ProcessEnv {
     env.CONVERSATION_ID = convId;
   }
 
-  // Inject API key and base URL from settings if not already in env
   if (!env.LETTA_API_KEY || !env.LETTA_BASE_URL) {
     try {
       const settings = settingsManager.getSettings();
@@ -529,14 +599,10 @@ export function getShellEnv(): NodeJS.ProcessEnv {
       if (!env.LETTA_BASE_URL) {
         env.LETTA_BASE_URL = getServerUrl();
       }
-    } catch {
-      // Settings not initialized yet, skip
-    }
+    } catch {}
   }
 
-  // Add NODE_PATH for skill scripts to resolve @letta-ai/letta-client
-  // ES modules don't respect NODE_PATH, but createRequire does
-  const nodeModulesDir = getPackageNodeModulesDir();
+  const nodeModulesDir = packageNodeModulesDir;
   if (nodeModulesDir) {
     const currentNodePath = env.NODE_PATH || "";
     env.NODE_PATH = currentNodePath
@@ -544,33 +610,17 @@ export function getShellEnv(): NodeJS.ProcessEnv {
       : nodeModulesDir;
   }
 
-  // Disable interactive pagers (fixes git log, man, etc. hanging)
   env.PAGER = "cat";
   env.GIT_PAGER = "cat";
   env.MANPAGER = "cat";
 
-  // Ensure TERM is set for proper color support
   if (!env.TERM) {
     env.TERM = "xterm-256color";
   }
 
-  // Desktop's local listener only has a localhost session token; the proxy owns
-  // the real Cloud token. Apply a process-local git URL rewrite so agent-run
-  // `git push`/`pull` inside $MEMORY_DIR uses the proxy without persisting the
-  // ephemeral localhost URL into the memory repo's git config.
   applyMemfsGitProxyEnv(env);
   if (sessionAccessToken) {
-    const memfsPrefix = `${trimBaseUrl(getShellMemfsBaseUrl(env))}/v1/git/`;
-    const encoded = Buffer.from(`letta:${sessionAccessToken}`).toString(
-      "base64",
-    );
-    appendGitConfigEnv(env, `credential.${memfsPrefix}.helper`, "");
-    appendGitConfigEnv(
-      env,
-      `http.${memfsPrefix}.extraHeader`,
-      `Authorization: Basic ${encoded}`,
-    );
-    env.GIT_TERMINAL_PROMPT = "0";
+    applySessionMemfsGitAuthEnv(env, sessionAccessToken);
   }
   applyHostedMemfsGitHeaderEnv(env);
 

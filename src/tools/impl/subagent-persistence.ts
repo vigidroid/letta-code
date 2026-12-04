@@ -1,0 +1,92 @@
+import { observeSubagentState } from "@/agent/subagent-state";
+import type { OpenSubagentStatusWriter } from "@/agent/subagents/lifecycle";
+import type { AgentSandboxOptions } from "@/backend/api/environments";
+import {
+  createSubagentWriter,
+  resumeSubagentWriter,
+  type SubagentLinks,
+  type SubagentSpawn,
+  usesCloudSubagents,
+} from "@/backend/api/subagents";
+import { getRuntimeActingUserAttribution } from "@/runtime-context";
+import type { SubagentLaunchArgs } from "@/types/subagent-protocol";
+
+export function createLaunchSubagentPersistence(
+  scope: { agentId: string; conversationId: string } | undefined,
+  args: Partial<SubagentLaunchArgs>,
+  description: string,
+  prompt: string,
+  harness: string,
+  forkContext: boolean,
+  computer?: string,
+  cloud?: AgentSandboxOptions,
+  launchTool?: "dispatch",
+): ((subagentId: string) => OpenSubagentStatusWriter) | undefined {
+  if (!scope || scope.conversationId === "default" || !usesCloudSubagents())
+    return;
+  const actingUserId = getRuntimeActingUserAttribution();
+  const input: Omit<SubagentSpawn, "status"> = {
+    parent_agent_id: scope.agentId,
+    parent_conversation_id: scope.conversationId,
+    description,
+    prompt,
+    harness,
+    launch_tool: launchTool,
+    subagent_type: args.subagent_type ?? null,
+    fork_context: forkContext,
+    model_config: args.model ? { model: args.model } : null,
+    agent_id: args.agent_id ?? null,
+    conversation_id:
+      args.conversation_id === "default"
+        ? null
+        : (args.conversation_id ?? null),
+    computer: computer ?? null,
+    repositories:
+      cloud?.githubRepositories?.map(
+        ({ owner, repo, commit }) =>
+          `${owner}/${repo}${commit ? `@${commit}` : ""}`,
+      ) ?? null,
+    sandbox_size: cloud?.sandboxSize ?? null,
+    mcp_config: args.mcp ?? null,
+    worker_session_id: null,
+  };
+  return (subagentId) => (status) => {
+    const write = createSubagentWriter({ ...input, status }, actingUserId);
+    let resolvedLinks: SubagentLinks = {};
+    observeSubagentState(subagentId, (state) => {
+      const links: SubagentLinks =
+        harness === "letta"
+          ? {
+              ...(state.agentId ? { agent_id: state.agentId } : {}),
+              ...(state.conversationId && state.conversationId !== "default"
+                ? { conversation_id: state.conversationId }
+                : {}),
+            }
+          : state.agentId
+            ? { worker_session_id: state.agentId }
+            : {};
+      const next = { ...resolvedLinks, ...links };
+      if (JSON.stringify(next) === JSON.stringify(resolvedLinks)) return;
+      resolvedLinks = next;
+      write(next);
+    });
+    return (status, report) => write({ status, report });
+  };
+}
+
+export function openExternalResumePersistence(
+  conversationId: string,
+  agentId: string,
+  actingUserId: string | null | undefined,
+): OpenSubagentStatusWriter {
+  return (initial) => {
+    const writer = resumeSubagentWriter(
+      conversationId,
+      { worker_session_id: agentId },
+      actingUserId,
+    );
+    writer?.update({ status: initial });
+    return (status, report) =>
+      writer?.update({ status, report, worker_session_id: agentId });
+  };
+}

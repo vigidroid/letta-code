@@ -1,7 +1,7 @@
-import { parseArgs } from "node:util";
 import { getMcpOriginatorToken } from "@/agent/mcp-originator-tokens";
 import { LETTA_CLOUD_API_URL } from "@/auth/oauth";
 import { getBackend } from "@/backend";
+import { getMcpOriginatorRunId } from "@/backend/api/mcp-originator-resolver";
 import { getMcpSubprocessBrokerClientOrDefault } from "@/backend/api/mcp-subprocess-broker";
 import { getServerUrl } from "@/backend/api/server-url";
 import {
@@ -28,16 +28,22 @@ import { getRuntimeContext } from "@/runtime-context";
 import { settingsManager } from "@/settings-manager";
 import { isRecord } from "@/utils/type-guards";
 import { type McpConnectDependencies, runMcpConnect } from "./mcp-connect";
+import { runMcpEvents } from "./mcp-events";
 import {
+  hasMcpAuthorizationHeader,
   loadMcpToolArgs,
   McpCliError,
   type McpOutput,
+  type ParsedMcpArgs,
+  parseMcpCommandLine,
   printMcpError,
   printMcpUsage,
   resolveMcpAgentId,
+  stringValue,
   writeMcpStderr,
   writeMcpStdout,
 } from "./mcp-io";
+import { getLocalServers } from "./mcp-local-servers";
 import {
   mergeMcpSearchResults,
   runMcpSearch,
@@ -94,15 +100,10 @@ interface CatalogTool {
 
 interface ToolCatalog {
   tools: CatalogTool[];
-  /** True when hosted Letta Cloud excluded stdio-type cloud servers. */
   excludedHostedStdioServers: boolean;
   close(): Promise<void>;
 }
 
-/**
- * Hosted Letta Cloud cannot execute stdio-type cloud-connected servers, so
- * their synced tools must not surface through tools/schema/search/call.
- */
 function defaultIsHostedLettaCloud(): boolean {
   try {
     return getServerUrl() === LETTA_CLOUD_API_URL;
@@ -125,57 +126,6 @@ export interface McpSubcommandDependencies extends McpConnectDependencies {
   env?: NodeJS.ProcessEnv;
   stdout?: McpOutput;
   stderr?: McpOutput;
-}
-
-interface ParsedMcpArgs {
-  action?: string;
-  target?: string;
-  values: ReturnType<typeof parseMcpArgs>["values"];
-}
-
-function parseMcpArgs(argv: string[]) {
-  return parseArgs({
-    args: argv,
-    options: {
-      help: { type: "boolean", short: "h" },
-      agent: { type: "string" },
-      "agent-id": { type: "string" },
-      mode: { type: "string" },
-      limit: { type: "string" },
-      full: { type: "boolean" },
-      args: { type: "string" },
-      "args-file": { type: "string" },
-      "server-url": { type: "string" },
-      "client-name": { type: "string" },
-    },
-    strict: true,
-    allowPositionals: true,
-  });
-}
-
-function parseCommandLine(argv: string[]): ParsedMcpArgs {
-  const parsed = parseMcpArgs(argv);
-  const [action, target, ...extra] = parsed.positionals;
-  if (extra.length > 0) {
-    throw new McpCliError(
-      "invalid_arguments",
-      `Unexpected positional arguments: ${extra.join(" ")}`,
-    );
-  }
-  return { action, target, values: parsed.values };
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function getLocalServers(
-  deps: McpSubcommandDependencies,
-  agentId: string,
-): McpServerConfig[] {
-  return (deps.getLocalServers ?? ((id) => settingsManager.getMcpServers(id)))(
-    agentId,
-  );
 }
 
 function serverMcpAvailable(deps: McpSubcommandDependencies): boolean {
@@ -229,7 +179,6 @@ function redactUrl(value: string): string {
   }
 }
 
-/** Redact values that follow (or are inline with) sensitive-named flags. */
 function redactArgs(args: string[]): string[] {
   const redacted: string[] = [];
   let redactNext = false;
@@ -313,7 +262,7 @@ async function listUnifiedServers(
   deps: McpSubcommandDependencies,
   agentId: string,
 ): Promise<ServerTarget[]> {
-  const local = getLocalServers(deps, agentId).map(
+  const local = (await getLocalServers(deps, agentId)).map(
     (config): ServerTarget => ({ kind: "client", config }),
   );
   if (!serverMcpAvailable(deps)) return local;
@@ -353,24 +302,16 @@ function resolveServer(
   return match;
 }
 
-function hasAuthorizationHeader(config: McpServerConfig): boolean {
-  return (
-    (config.transport === "http" || config.transport === "sse") &&
-    Object.keys(config.headers ?? {}).some(
-      (name) => name.toLowerCase() === "authorization",
-    )
-  );
-}
-
 async function oauthForConfig(
   deps: McpSubcommandDependencies,
   agentId: string,
   config: McpServerConfig,
   interactive: boolean,
 ): Promise<McpOAuthConnection | undefined> {
-  if (config.transport !== "http" && config.transport !== "sse")
+  if (config.transport !== "http" && config.transport !== "sse") {
     return undefined;
-  if (hasAuthorizationHeader(config)) return undefined;
+  }
+  if (hasMcpAuthorizationHeader(config.headers)) return undefined;
   const create = deps.createOAuthSession ?? createMcpOAuthSession;
   return create(agentId, config.name, config.url, {
     interactive,
@@ -430,8 +371,6 @@ async function buildToolCatalog(
     ? servers.filter((target) => target.kind === options.targetKind)
     : servers;
   if (options.serverAliasGroup !== undefined) {
-    // Trailing underscores and minted suffixes (foo_ -> foo__2) can overlap
-    // the delimiter. Group both server aliases and call names identically.
     activeServers = servers.filter(
       (target) =>
         serverAliasGroup(aliases.get(serverKey(target)) ?? "") ===
@@ -696,7 +635,8 @@ async function runSearch(
   stdout: McpOutput,
 ): Promise<number> {
   const serverSearchAvailable = serverMcpAvailable(deps);
-  const hasClientLocalServers = getLocalServers(deps, agentId).length > 0;
+  const hasClientLocalServers =
+    (await getLocalServers(deps, agentId)).length > 0;
   return runMcpSearch({
     query: parsed.target,
     mode: stringValue(parsed.values.mode),
@@ -742,9 +682,6 @@ async function runSearch(
               tool.target.toolId === result.toolId,
           );
           if (!callable) {
-            // The server-side index still contains tools from servers the
-            // catalog excluded (stdio-type cloud servers on hosted Letta
-            // Cloud); drop those instead of surfacing uncallable results.
             if (resolvedCatalog.excludedHostedStdioServers) {
               return [];
             }
@@ -823,39 +760,30 @@ async function callCatalogTool(
       `MCP tool '${toolName}' is not available`,
     );
   }
-  // When this call runs inside a listener turn attributed to a cloud super
-  // run, forward that run's originator token (in-memory store lookup only;
-  // the value is never logged here). Unattributed callers omit the header.
-  const originatorSuperRunId = getRuntimeContext()?.mcpOriginatorSuperRunId;
-  const originatorToken = getMcpOriginatorToken(originatorSuperRunId);
-  if (originatorSuperRunId && !originatorToken) {
-    // The turn is attributed to a super run but holds no token — expected
-    // after a listener restart, when the durable ledger replays an
-    // acknowledged input but the memory-only token store was cleared. The
-    // call proceeds without the header; the server fails closed on any
-    // restricted connection. Surface the loss so it is never silent.
+  if (tool.target.kind === "client")
+    return tool.target.connection.callTool(tool.target.rawName, args, options);
+  const client = await getServerClient(deps);
+  const context = getRuntimeContext();
+  const currentOrigin = () => getMcpOriginatorRunId(context);
+  const runId = currentOrigin();
+  const token = await getMcpOriginatorToken(runId);
+  if (runId && !token) {
     console.warn(
-      `[mcp-originator] no originator token held for super run ${originatorSuperRunId}; running tool call unattributed (expected after listener restart)`,
+      `[mcp-originator] no originator token held for super run ${runId}; running tool call unattributed (expected after listener restart)`,
     );
   }
-  return tool.target.kind === "client"
-    ? await tool.target.connection.callTool(tool.target.rawName, args, options)
-    : mcpToolResultFromServer(
-        await runUnifiedMcpTool({
-          client: await getServerClient(deps),
-          agentId,
-          mcpServerId: tool.target.serverId,
-          toolId: tool.target.toolId,
-          args,
-          ...(originatorToken ? { originatorToken } : {}),
-        }),
-      );
+  return mcpToolResultFromServer(
+    await runUnifiedMcpTool({
+      client,
+      agentId,
+      mcpServerId: tool.target.serverId,
+      toolId: tool.target.toolId,
+      args,
+      ...(token && runId === currentOrigin() ? { originatorToken: token } : {}),
+    }),
+  );
 }
 
-/**
- * Call one agent-scoped MCP tool by its `mcp__server__tool` name, resolving it
- * through the same catalog as `letta mcp call`.
- */
 export async function callAgentMcpTool(
   agentId: string,
   toolName: string,
@@ -880,10 +808,6 @@ export interface AgentMcpSession {
   close(): Promise<void>;
 }
 
-/**
- * Resolve server identities once, then load only servers a script uses.
- * Concurrent calls share each server's catalog and connection until close().
- */
 export function createAgentMcpSession(
   agentId: string,
   deps: McpSubcommandDependencies = {},
@@ -962,7 +886,7 @@ export async function runMcpSubcommand(
   const stderr = deps.stderr ?? writeMcpStderr;
   let parsed: ParsedMcpArgs;
   try {
-    parsed = parseCommandLine(argv);
+    parsed = parseMcpCommandLine(argv);
   } catch (error) {
     await printMcpError(stderr, error);
     return 1;
@@ -973,10 +897,11 @@ export async function runMcpSubcommand(
     return 0;
   }
 
+  const env = deps.env ?? process.env;
   let agentId = resolveMcpAgentId(
     stringValue(parsed.values.agent),
     stringValue(parsed.values["agent-id"]),
-    deps.env ?? process.env,
+    env,
   );
   if (!agentId) {
     await printMcpError(
@@ -993,13 +918,25 @@ export async function runMcpSubcommand(
   try {
     await (deps.initializeSettings ?? (() => settingsManager.initialize()))();
     if (!parsed.values.agent && !parsed.values["agent-id"]) {
-      agentId = await getMcpScopeAgentId(
-        agentId,
-        deps.env ?? process.env,
-        deps.lookupParentAgent,
-      );
+      agentId = await getMcpScopeAgentId(agentId, env, deps.lookupParentAgent);
     }
     switch (parsed.action) {
+      case "events":
+      case "watch":
+        return await runMcpEvents(
+          parsed,
+          await getLocalServers(deps, agentId),
+          deps,
+          stdout,
+          {
+            agentId,
+            conversationId:
+              env.LETTA_CONVERSATION_ID?.trim() ||
+              env.CONVERSATION_ID?.trim() ||
+              undefined,
+          },
+          (config) => oauthForConfig(deps, agentId, config, false),
+        );
       case "list":
         return await runList(deps, agentId, stdout);
       case "get":

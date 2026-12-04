@@ -12,7 +12,6 @@ export const TASK_HARNESSES = [
   ...EXTERNAL_CODING_AGENT_TYPES,
 ] as const;
 
-/** A named preset owns launch settings; retain the assignment, computer, and harness metadata. */
 export function applySubagentPreset<T extends Partial<SubagentLaunchArgs>>(
   args: T,
 ): T {
@@ -28,7 +27,6 @@ export function applySubagentPreset<T extends Partial<SubagentLaunchArgs>>(
   };
 }
 
-/** Presets own context; existing targets resume without an implicit fork. */
 export function shouldForkTaskContext(args: {
   fork_context?: unknown;
   subagent_type?: unknown;
@@ -48,7 +46,6 @@ type TaskAgentSelection =
   | { kind: "external"; type: ExternalCodingAgentType }
   | { kind: "letta"; subagentType: string };
 
-/** Resolve a preset first, otherwise the explicitly selected runner and context. */
 export function resolveTaskAgentSelection(args: {
   harness?: unknown;
   subagent_type?: unknown;
@@ -56,6 +53,10 @@ export function resolveTaskAgentSelection(args: {
   agent_id?: unknown;
   conversation_id?: unknown;
 }): { selection: TaskAgentSelection } | { error: string } {
+  const harness = args.harness === undefined ? "letta" : args.harness;
+  const name = typeof harness === "string" ? harness.trim() : "";
+  if (args.fork_context !== undefined && typeof args.fork_context !== "boolean")
+    return { error: "fork_context must be a boolean" };
   if (args.subagent_type !== undefined) {
     if (typeof args.subagent_type !== "string" || !args.subagent_type.trim())
       return { error: "subagent_type must be a non-empty string" };
@@ -65,17 +66,12 @@ export function resolveTaskAgentSelection(args: {
       TASK_HARNESSES.some((h) => h === name)
     ) {
       return {
-        error: `"${name}" is not a selectable subagent_type. Omit subagent_type to use harness and fork_context, or choose a preset from Available Agents.`,
+        error: `"${name}" is not a selectable subagent_type. Choose a preset from Available Agents in the Agent tool, or omit subagent_type.`,
       };
     }
     return { selection: { kind: "letta", subagentType: name } };
   }
-  if (args.fork_context !== undefined && typeof args.fork_context !== "boolean")
-    return { error: "fork_context must be a boolean" };
-  const harness = args.harness === undefined ? "letta" : args.harness;
-  if (typeof harness !== "string" || !harness.trim())
-    return { error: "harness must be a non-empty string" };
-  const name = harness.trim();
+  if (!name) return { error: "harness must be a non-empty string" };
   if (isExternalCodingAgentType(name))
     return { selection: { kind: "external", type: name } };
   if (name !== "letta")
@@ -90,7 +86,6 @@ export function resolveTaskAgentSelection(args: {
   };
 }
 
-/** The subagent_type values to suggest, given the loaded Letta config names. */
 export function listSubagentTypes(configNames: string[]): string {
   return (
     configNames
@@ -99,7 +94,6 @@ export function listSubagentTypes(configNames: string[]): string {
   );
 }
 
-/** Config for an App Server-prepared conversation (`subagent_type: custom`). */
 export function preparedConversationConfig(): SubagentConfig {
   return {
     name: "custom",

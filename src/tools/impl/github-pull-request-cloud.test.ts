@@ -157,6 +157,36 @@ const expected: GitHubPullRequestSnapshot = {
     },
   ],
 };
+describe.each(["same head", "changed head"])("WatchPR checks on %s", (head) => {
+  test.each([
+    { phase: "success", isDraft: false, postsLink: true },
+    { phase: "success", isDraft: true, postsLink: false },
+    { phase: "failure", isDraft: false, postsLink: false },
+    { phase: "pending", isDraft: false, postsLink: false },
+  ] as const)(
+    "phase $phase, draft $isDraft",
+    ({ phase, isDraft, postsLink }) => {
+      const previous = {
+        ...expected,
+        checks: [{ ...check, phase: "pending" as const }],
+      };
+      const current = {
+        ...expected,
+        headSha: head === "same head" ? sha : "b".repeat(40),
+        isDraft,
+        checks: [{ ...check, phase }],
+      };
+      const { events } = diffGitHubPullRequestSnapshots(previous, current, [
+        "checks_done",
+      ]);
+      expect(events).toHaveLength(phase === "pending" ? 0 : 1);
+      expect(events.join("\n").includes("post this PR's link now")).toBe(
+        postsLink,
+      );
+    },
+  );
+});
+
 const options = { cwd: process.cwd() };
 
 function success() {
@@ -197,7 +227,6 @@ describe("Cloud snapshot fetcher", () => {
         ["https://api.letta.com", "local", false],
       ] as const) {
         process.env.LETTA_BASE_URL = url;
-        // The backend mode is process-global, so set it explicitly per case.
         setConfiguredBackendMode(mode);
         const request = mock(async () => success());
         const fetchGh = mock(async () => expected);
@@ -307,7 +336,6 @@ describe("Cloud snapshot fetcher", () => {
       expect(result).toEqual(expected);
       expect(trackError).toHaveBeenCalledTimes(1);
       expect(fetchGh).not.toHaveBeenCalled();
-      // Another cooldown in the same watch must not duplicate telemetry.
       wait.mockImplementation(async (ms) => {
         time += ms;
         request.mockImplementation(async () => success());
@@ -410,6 +438,15 @@ describe("Cloud snapshot fetcher", () => {
       inaccessible: true,
       snapshot: null,
     });
+    expect(
+      await createGitHubPullRequestSnapshotFetcher({
+        isCloud: () => true,
+        allowInaccessibleFallback: true,
+        fetchGh,
+        request: async () => inaccessible,
+      })(ref, options),
+    ).toBe(expected);
+    fetchGh.mockClear();
     const missing = { status: 200 as const, body: { snapshots: [] } };
     for (const result of [inaccessible, missing]) {
       await expect(

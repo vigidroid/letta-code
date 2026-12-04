@@ -32,8 +32,6 @@ async function waitForProcessExit(pid: number): Promise<void> {
 
 describe.skipIf(process.platform === "win32")("subagent process", () => {
   test("hides the Windows console window for subagent processes", async () => {
-    // A detached listener has no console on Windows, so a child spawned
-    // without windowsHide opens a visible console window that steals focus.
     const spawnSpy = spyOn(childProcess, "spawn");
     try {
       const running = spawnSubagentProcess(
@@ -91,8 +89,6 @@ describe.skipIf(process.platform === "win32")("subagent process", () => {
 describe.skipIf(process.platform !== "linux")(
   "managed workload process",
   () => {
-    // Stand-in for systemd-run: records its options, then execs the command
-    // after `--` in place, as `systemd-run --scope` does.
     function installFakeSystemdRun(): { binDir: string; argsFile: string } {
       const binDir = mkdtempSync(join(tmpdir(), "fake-systemd-run-"));
       const argsFile = join(binDir, "args");
@@ -113,7 +109,6 @@ describe.skipIf(process.platform !== "linux")(
       return { binDir, argsFile };
     }
 
-    // Reports its own PID, then echoes one stream-json line from stdin.
     const echoScript = [
       'process.stdout.write(JSON.stringify({ pid: process.pid }) + "\\n");',
       'process.stdin.once("data", (d) => { process.stdout.write(d); process.exit(0); });',
@@ -173,7 +168,6 @@ describe.skipIf(process.platform !== "linux")(
   },
 );
 
-// Native CLI shims such as codex.cmd run behind cmd.exe on Windows.
 test.skipIf(process.platform !== "win32")(
   "managed cancellation kills a Windows cmd wrapper and its descendant",
   async () => {
@@ -214,3 +208,31 @@ test.skipIf(process.platform !== "win32")(
   },
   10_000,
 );
+
+test("subagent launch inherits an ephemeral broker and closes it on process exit", async () => {
+  const { runWithRuntimeContext } = await import("@/runtime-context");
+  const { createMcpSubprocessBrokerClient } = await import(
+    "@/backend/api/mcp-subprocess-broker"
+  );
+  const running = runWithRuntimeContext({ agentId: "parent" }, () =>
+    spawnSubagentProcess(
+      process.execPath,
+      [
+        "-e",
+        "process.stdout.write(JSON.stringify({ LETTA_MCP_SUBPROCESS_BROKER_KEY: process.env.LETTA_MCP_SUBPROCESS_BROKER_KEY, LETTA_MCP_SUBPROCESS_BROKER_SOCKET: process.env.LETTA_MCP_SUBPROCESS_BROKER_SOCKET }));",
+      ],
+      { cwd: process.cwd(), env: process.env },
+    ),
+  );
+  let output = "";
+  running.process.stdout.on("data", (chunk) => {
+    output += chunk;
+  });
+  await running.completion;
+  const env = JSON.parse(output);
+  expect(env.LETTA_MCP_SUBPROCESS_BROKER_KEY).toHaveLength(64);
+  expect(env.LETTA_MCP_SUBPROCESS_BROKER_SOCKET).toBeTruthy();
+  const client = createMcpSubprocessBrokerClient(env);
+  if (!client) throw new Error("missing broker");
+  await expect(client.post("/v1/subagent-tools/list")).rejects.toThrow();
+});

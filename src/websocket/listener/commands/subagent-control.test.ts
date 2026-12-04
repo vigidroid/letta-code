@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
   clearAllSubagents,
   completeSubagent,
@@ -7,7 +7,11 @@ import {
   updateSubagent,
 } from "@/agent/subagent-state";
 import type { SubagentResult } from "@/agent/subagents";
+import type { AppServerClient } from "@/app-server-client";
+import { telemetry } from "@/telemetry";
+import { REMOTE_SUBAGENT_MESSAGE_DEDUPE_PENDING_TTL_MS } from "@/tools/impl/claude-steer-timeouts";
 import type { sendClaudeMessage } from "@/tools/impl/claude-stream-session";
+import { trackExternalFollowupCompletion } from "@/tools/impl/external-coding-agent-task";
 import {
   clearNativeSessionCaptureForTests,
   rememberNativeSession,
@@ -16,6 +20,8 @@ import {
   backgroundTasks,
   scheduleBackgroundTaskCleanup,
 } from "@/tools/impl/process_manager";
+import { sendRemoteExternalCodingAgentMessage } from "@/tools/impl/remote-external-coding-agent";
+import type { SubagentMessageCommand } from "@/types/subagent-protocol";
 import { readSubagentDepth } from "@/utils/subagent-depth-env";
 import { createRuntime } from "@/websocket/listener/lifecycle";
 import { createConversationRuntime } from "@/websocket/listener/runtime";
@@ -52,7 +58,16 @@ function fixture() {
   return { parent, abortController };
 }
 
-// Keep worker resumes off the real vault and MCP inventory.
+type FollowupDependencies = NonNullable<
+  Parameters<typeof handleSubagentMessageCommand>[2]
+>;
+type TrackedFollowup = Parameters<typeof trackExternalFollowupCompletion>[0];
+const trackedTask = {
+  taskId: "task-follow",
+  outputFile: "/tmp/follow",
+  subagentId: "subagent-follow",
+};
+
 const workerEnv = {
   resolveSecretEnv: async () => ({}),
   resolveMcpReminder: async () => undefined,
@@ -60,17 +75,16 @@ const workerEnv = {
 
 afterEach(async () => {
   jest.useRealTimers();
+  jest.restoreAllMocks();
   clearAllSubagents();
   backgroundTasks.clear();
   __resetSubagentControlDedupeForTests();
   await clearNativeSessionCaptureForTests();
 });
 
-/** Launch and finish a published run, then let its background task expire. */
 function evictedFixture() {
   jest.useFakeTimers();
   const { parent } = fixture();
-  // Recorded by the launch on this computer; not a Cloud URL, so no capture.
   rememberNativeSession(
     "claude_code",
     nativeId.slice("claude_".length),
@@ -151,6 +165,7 @@ describe("remote external subagent control", () => {
           scope.conversation_id,
         );
         let trackedScope: unknown;
+        let completion: Promise<SubagentResult> | undefined;
         let sends = 0;
         const response = await handleSubagentMessageCommand(
           {
@@ -178,6 +193,7 @@ describe("remote external subagent control", () => {
             },
             track: (args) => {
               trackedScope = args.parentScope;
+              completion = args.completion;
               return {
                 taskId: "followup",
                 outputFile: "/tmp/followup",
@@ -188,6 +204,7 @@ describe("remote external subagent control", () => {
         );
         const owned = agentId === runtime.agent_id;
         expect(response.success).toBe(owned);
+        await completion;
         expect(sends).toBe(owned ? 1 : 0);
         if (owned) {
           expect(response).toMatchObject({ delivery: "resumed" });
@@ -224,6 +241,7 @@ describe("remote external subagent control", () => {
       parent,
       {
         workerEnv,
+        hasActiveTurn: () => true,
         sendClaude: async (options) => {
           signal = options.signal;
           return { mode: "steered", sessionId: nativeId };
@@ -232,6 +250,30 @@ describe("remote external subagent control", () => {
     );
     expect(signal).toBeUndefined();
     expect(response).toMatchObject({ success: true, delivery: "steered" });
+  });
+
+  test("reports a steer queued behind an unacknowledged interrupt", async () => {
+    const { parent } = fixture();
+    const response = await handleSubagentMessageCommand(
+      {
+        type: "subagent_message",
+        request_id: "queued-steer",
+        runtime,
+        agent_id: nativeId,
+        message: "Change course",
+      },
+      parent,
+      {
+        workerEnv,
+        hasActiveTurn: () => true,
+        sendClaude: async () => ({
+          mode: "steered",
+          sessionId: nativeId,
+          queued: true,
+        }),
+      },
+    );
+    expect(response).toMatchObject({ success: true, delivery: "queued" });
   });
 
   test("deduplicates a retried request ID", async () => {
@@ -246,6 +288,7 @@ describe("remote external subagent control", () => {
     };
     const deps = {
       workerEnv,
+      hasActiveTurn: () => true,
       sendClaude: async () => {
         calls += 1;
         return { mode: "steered" as const, sessionId: nativeId };
@@ -257,6 +300,188 @@ describe("remote external subagent control", () => {
     ]);
     expect(calls).toBe(1);
     expect(second).toEqual(first);
+  });
+
+  test("reconnects a closed follow-up socket without steering twice, even during a slow steer", async () => {
+    const { parent } = fixture();
+    const started = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<{
+      mode: "steered";
+      sessionId: string;
+    }>();
+    let now = 0;
+    let steers = 0;
+    const deps = {
+      workerEnv,
+      hasActiveTurn: () => true,
+      now: () => now,
+      sendClaude: async () => {
+        steers++;
+        started.resolve();
+        return receipt.promise;
+      },
+    };
+    const commands: SubagentMessageCommand[] = [];
+    const pending: Promise<unknown>[] = [];
+    const closes = [jest.fn(), jest.fn()];
+    const clients = closes.map(
+      (close, attempt) =>
+        ({
+          close,
+          onMessage: () => () => {},
+          onDisconnect: () => () => {},
+          sendSubagentMessage: async (command: SubagentMessageCommand) => {
+            commands.push(command);
+            const response = handleSubagentMessageCommand(
+              command,
+              parent,
+              deps,
+            );
+            pending.push(response);
+            if (attempt === 0) {
+              await started.promise;
+              now = 31_000;
+              throw new Error("App-server socket closed");
+            }
+            receipt.resolve({ mode: "steered", sessionId: nativeId });
+            return response;
+          },
+        }) as unknown as AppServerClient,
+    );
+    let attempts = 0;
+    const resolvedIds: string[] = [];
+    const result = await sendRemoteExternalCodingAgentMessage(
+      {
+        agentId: `${nativeId}@computer`,
+        parentScope: {
+          agentId: runtime.agent_id,
+          conversationId: runtime.conversation_id,
+        },
+        message: "Only once",
+        toolCallId: "follow-up-1",
+      },
+      {
+        resolveComputer: async () => ({
+          connectionId: `conn-${resolvedIds.length + 1}`,
+          environment: remoteEnvironment(),
+        }),
+        connect: async (id) => {
+          resolvedIds.push(id);
+          return clients[attempts++] as AppServerClient;
+        },
+      },
+    );
+    await Promise.all(pending);
+    expect(result).toEqual({ delivery: "steered" });
+    expect(resolvedIds).toEqual(["conn-1", "conn-2"]);
+    expect(commands).toHaveLength(2);
+    expect(commands[1]).toEqual(commands[0]);
+    expect(steers).toBe(1);
+    for (const close of closes) expect(close).toHaveBeenCalledTimes(1);
+    now = 60_000;
+    await handleSubagentMessageCommand(
+      commands[0] as SubagentMessageCommand,
+      parent,
+      deps,
+    );
+    expect(steers).toBe(1);
+  });
+
+  test("reports socket_closed after both follow-up attempts lose their socket", async () => {
+    const report = spyOn(telemetry, "trackError").mockImplementation(() => {});
+    spyOn(telemetry, "flush").mockResolvedValue(undefined);
+    const commands: SubagentMessageCommand[] = [];
+    const closes = [jest.fn(), jest.fn()];
+    let attempts = 0;
+    const resolveComputer = jest.fn(async () => ({
+      connectionId: "conn-test",
+      environment: remoteEnvironment(),
+    }));
+    await expect(
+      sendRemoteExternalCodingAgentMessage(
+        {
+          agentId: `${nativeId}@computer`,
+          parentScope: {
+            agentId: runtime.agent_id,
+            conversationId: runtime.conversation_id,
+          },
+          message: "Continue",
+        },
+        {
+          resolveComputer,
+          connect: async () =>
+            ({
+              close: closes[attempts++],
+              onMessage: () => () => {},
+              onDisconnect: () => () => {},
+              sendSubagentMessage: async (command: SubagentMessageCommand) => {
+                commands.push(command);
+                throw new Error("App-server socket closed");
+              },
+            }) as unknown as AppServerClient,
+        },
+      ),
+    ).rejects.toThrow("The message may not have been delivered");
+    expect(commands).toHaveLength(2);
+    expect(commands[1]).toEqual(commands[0]);
+    expect(resolveComputer).toHaveBeenCalledTimes(2);
+    expect(attempts).toBe(2);
+    for (const close of closes) expect(close).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(report.mock.calls[0]?.[2] as string).error_code).toBe(
+      "socket_closed",
+    );
+  });
+
+  test("evicts a stuck pending steer after the caller retry budget cap", async () => {
+    const { parent } = fixture();
+    const started = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ] as const;
+    const receipts = [
+      Promise.withResolvers<{ mode: "steered"; sessionId: string }>(),
+      Promise.withResolvers<{ mode: "steered"; sessionId: string }>(),
+    ] as const;
+    let now = 0;
+    let steers = 0;
+    const command: SubagentMessageCommand = {
+      type: "subagent_message",
+      request_id: "stuck-steer",
+      runtime,
+      agent_id: nativeId,
+      message: "Only retry after the cap",
+    };
+    const deps = {
+      workerEnv,
+      hasActiveTurn: () => true,
+      now: () => now,
+      sendClaude: async () => {
+        const attempt = steers++;
+        started[attempt]?.resolve();
+        const receipt = receipts[attempt];
+        if (!receipt) throw new Error("Unexpected extra steer");
+        return receipt.promise;
+      },
+    };
+    const original = handleSubagentMessageCommand(command, parent, deps);
+    await started[0].promise;
+    now = REMOTE_SUBAGENT_MESSAGE_DEDUPE_PENDING_TTL_MS - 1;
+    const beforeCap = handleSubagentMessageCommand(command, parent, deps);
+    expect(steers).toBe(1);
+
+    now = REMOTE_SUBAGENT_MESSAGE_DEDUPE_PENDING_TTL_MS + 1;
+    const afterCap = handleSubagentMessageCommand(command, parent, deps);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(steers).toBe(2);
+
+    receipts[0].resolve({ mode: "steered", sessionId: nativeId });
+    await Promise.all([original, beforeCap]);
+    now += 31_000;
+    const retry = handleSubagentMessageCommand(command, parent, deps);
+    receipts[1].resolve({ mode: "steered", sessionId: nativeId });
+    await Promise.all([afterCap, retry]);
+    expect(steers).toBe(2);
   });
 
   test("delivers the same request ID from different parents", async () => {
@@ -304,18 +529,145 @@ describe("remote external subagent control", () => {
     const [first, second] = await Promise.all([
       handleSubagentMessageCommand({ ...command, runtime }, firstParent, {
         workerEnv,
+        hasActiveTurn: () => true,
         sendClaude,
       }),
       handleSubagentMessageCommand(
         { ...command, runtime: secondRuntime },
         secondParent,
-        { workerEnv, sendClaude },
+        { workerEnv, sendClaude, hasActiveTurn: () => true },
       ),
     ]);
 
     expect(calls).toBe(2);
     expect(first).toMatchObject({ success: true });
     expect(second).toMatchObject({ success: true });
+  });
+
+  test.each(["success", "failure", "interrupt"] as const)(
+    "acknowledges idle resume before startup resolves (%s)",
+    async (outcome) => {
+      const { parent } = fixture();
+      const entered = Promise.withResolvers<AbortSignal | undefined>();
+      const startup =
+        Promise.withResolvers<Awaited<ReturnType<typeof sendClaudeMessage>>>();
+      const ready = Promise.withResolvers<Record<string, string>>();
+      let tracked: TrackedFollowup | undefined;
+      let interrupts = 0;
+      const abort = Promise.withResolvers<void>();
+      const response = await handleSubagentMessageCommand(
+        {
+          type: "subagent_message",
+          request_id: "idle-startup",
+          runtime,
+          agent_id: nativeId,
+          message: "Continue",
+        },
+        parent,
+        {
+          workerEnv: { ...workerEnv, resolveSecretEnv: () => ready.promise },
+          reserveCapture: async () => ({ capture: async () => {} }),
+          sendClaude: async ({ signal, beforeStart }) => {
+            await beforeStart?.();
+            signal?.addEventListener("abort", () => abort.resolve(), {
+              once: true,
+            });
+            entered.resolve(signal);
+            return startup.promise;
+          },
+          track: (args) => {
+            tracked = args;
+            return outcome === "interrupt"
+              ? trackExternalFollowupCompletion(args)
+              : trackedTask;
+          },
+        },
+      );
+      expect(response).toMatchObject({ success: true, delivery: "resumed" });
+      ready.resolve({ TEST_TOKEN: "private-startup-token" });
+      const signal = await entered.promise;
+      const stopped =
+        outcome === "interrupt"
+          ? handleSubagentStopCommand(
+              {
+                type: "subagent_stop",
+                request_id: "stop-startup",
+                runtime,
+                agent_id: nativeId,
+              },
+              parent,
+            )
+          : undefined;
+      if (stopped) await abort.promise;
+      if (outcome === "failure")
+        startup.reject(new Error("Failed with private-startup-token"));
+      else
+        startup.resolve({
+          mode: "resumed",
+          sessionId: nativeId,
+          interrupt: async () => {
+            interrupts += 1;
+          },
+          completion: Promise.resolve({
+            agentId: nativeId,
+            success: !signal?.aborted,
+            report: "Done",
+          }),
+        });
+      const result = await tracked?.completion;
+      if (stopped) expect(await stopped).toMatchObject({ stopped: true });
+      expect(result?.success).toBe(outcome === "success");
+      if (outcome === "failure") {
+        expect(result?.error).toContain("Failed with");
+        expect(result?.error).not.toContain("private-startup-token");
+      }
+      expect(interrupts).toBe(outcome === "interrupt" ? 1 : 0);
+    },
+  );
+
+  test("serializes distinct idle follow-ups through startup", async () => {
+    const { parent } = fixture();
+    const startup = Promise.withResolvers<void>();
+    const firstTurn = Promise.withResolvers<SubagentResult>();
+    const sent: string[] = [];
+    const completions: Promise<SubagentResult>[] = [];
+    const deps: FollowupDependencies = {
+      workerEnv,
+      sendClaude: async ({ prompt }) => {
+        sent.push(prompt);
+        if (prompt === "second")
+          return { mode: "steered", sessionId: nativeId };
+        await startup.promise;
+        return {
+          mode: "resumed",
+          sessionId: nativeId,
+          completion: firstTurn.promise,
+          interrupt: async () => {},
+        };
+      },
+      track: ({ completion }) => {
+        completions.push(completion);
+        return trackedTask;
+      },
+    };
+    for (const message of ["first", "second"]) {
+      const command: SubagentMessageCommand = {
+        type: "subagent_message",
+        request_id: message,
+        runtime,
+        agent_id: nativeId,
+        message,
+      };
+      expect(
+        await handleSubagentMessageCommand(command, parent, deps),
+      ).toMatchObject({ delivery: "resumed" });
+    }
+    expect(sent).not.toContain("second");
+    startup.resolve();
+    expect(await completions[1]).toMatchObject({ success: true });
+    expect(sent).toEqual(["first", "second"]);
+    firstTurn.resolve({ agentId: nativeId, success: true, report: "Done" });
+    await completions[0];
   });
 
   test("tracks resumed work with the caller tool call ID", async () => {
@@ -346,11 +698,7 @@ describe("remote external subagent control", () => {
         }),
         track: ((args: Record<string, unknown>) => {
           tracked = args;
-          return {
-            taskId: "task-follow",
-            outputFile: "/tmp/follow",
-            subagentId: "subagent-follow",
-          };
+          return trackedTask;
         }) as never,
       },
     );
@@ -388,18 +736,10 @@ describe("remote external subagent control", () => {
         }),
         track: ((args: Record<string, unknown>) => {
           tracked = args;
-          return {
-            taskId: "task-follow",
-            outputFile: "/tmp/follow",
-            subagentId: "subagent-follow",
-          };
+          return trackedTask;
         }) as never,
       },
     );
-    // The worker holds the caller's runtime only as a sideband control scope.
-    // Emitting the notice here starts a turn on the caller's conversation from
-    // the worker's sandbox; claiming the runtime makes Cloud route the
-    // caller's deliveries here. Both must stay off on this path.
     expect(tracked).toMatchObject({
       publishResult: true,
       emitCompletionNotification: false,
@@ -419,10 +759,9 @@ describe("remote external subagent control", () => {
       agent_id: nativeId,
       message: "Continue",
     };
-    const deps: NonNullable<
-      Parameters<typeof handleSubagentMessageCommand>[2]
-    > = {
+    const deps: FollowupDependencies = {
       workerEnv,
+      hasActiveTurn: () => true,
       sendClaude: async (options) => {
         sends += 1;
         await options.beforeStart?.();
@@ -494,25 +833,21 @@ describe("remote external subagent control", () => {
         },
         track: ((args: { completion: Promise<SubagentResult> }) => {
           tracked = args.completion;
-          return {
-            taskId: "task-follow",
-            outputFile: "/tmp/follow",
-            subagentId: "subagent-follow",
-          };
+          return trackedTask;
         }) as never,
       },
     );
     expect(response).toMatchObject({ success: true, delivery: "resumed" });
+    const result = await tracked;
     expect(sent?.[1]?.env).toMatchObject({
       GITHUB_TOKEN: "vault-token-123",
       LETTA_PARENT_AGENT_ID: "agent-a",
       LETTA_CODE_AGENT_ROLE: "subagent",
-      // One below the listener's own depth, as on launch.
       LETTA_SUBAGENT_DEPTH: String(readSubagentDepth(process.env) + 1),
       LETTA_ACTING_USER_ID: "user-a",
     });
     expect(sent?.[0].mcpReminder).toContain("MCP servers available: github");
-    expect((await tracked)?.report).not.toContain("vault-token-123");
+    expect(result?.report).not.toContain("vault-token-123");
   });
 
   test("stops the owning background task", async () => {
@@ -546,6 +881,7 @@ describe("remote external subagent control", () => {
         parent,
         {
           workerEnv,
+          hasActiveTurn: () => true,
           sendClaude: async () => ({ mode: "steered", sessionId: nativeId }),
         },
       );
@@ -578,11 +914,7 @@ describe("remote external subagent control", () => {
           }),
           track: (() => {
             tracked = true;
-            return {
-              taskId: "task-follow",
-              outputFile: "/tmp/follow",
-              subagentId: "subagent-follow",
-            };
+            return trackedTask;
           }) as never,
         },
       );
@@ -650,3 +982,19 @@ describe("remote external subagent control", () => {
     });
   });
 });
+
+function remoteEnvironment() {
+  return {
+    id: "env-test",
+    connectionId: "conn-test",
+    deviceId: "computer",
+    connectionName: "computer",
+    organizationId: "org-test",
+    podId: null,
+    connectedAt: null,
+    lastHeartbeat: Date.now(),
+    lastSeenAt: 1,
+    firstSeenAt: 1,
+    metadata: { subagent_message: true },
+  };
+}

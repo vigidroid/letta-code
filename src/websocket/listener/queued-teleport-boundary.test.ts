@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import WebSocket from "ws";
 import { createBuffers } from "@/cli/helpers/accumulator";
+import type { InputCommand } from "@/types/input-command";
 import {
   markListenerConnectionInitialized,
   openListenerConnection,
@@ -23,9 +24,6 @@ afterEach(() => {
   createInterruptedTurnStore().remove("agent-1", "conv-1");
 });
 
-// Exercise admission and the real queue pump, rather than setting pump flags
-// on a manually constructed active turn. Only turn setup, tool execution and
-// the model send are replaced; both production handoff boundaries run below.
 test.each(["tool return", "end turn"] as const)(
   "an input started by the queue hands off at its next %s boundary",
   async (boundary) => {
@@ -156,8 +154,6 @@ test.each(["tool return", "end turn"] as const)(
           }),
         ]);
       } else {
-        // A pending teleport must also survive an end_turn response without
-        // declaring the Slack delivery terminal on the source.
         requestTeleport();
       }
       expect(
@@ -168,20 +164,22 @@ test.each(["tool return", "end turn"] as const)(
         }).finished,
       ).toBe(true);
     };
+    const frame: InputCommand = {
+      type: "input",
+      request_id: "slack-input",
+      runtime: { agent_id: "agent-1", conversation_id: "conv-1" },
+      payload: {
+        kind: "create_message",
+        messages: [{ role: "user", content: "reply in Slack" }],
+      },
+    };
     await routeInputFrame({
       runtime: listener,
       socket,
       connectionId: "source",
       opts: options,
-      parsed: {
-        type: "input",
-        request_id: "slack-input",
-        runtime: { agent_id: "agent-1", conversation_id: "conv-1" },
-        payload: {
-          kind: "create_message",
-          messages: [{ role: "user", content: "reply in Slack" }],
-        },
-      },
+      parsed: frame,
+      frameBytes: Buffer.byteLength(JSON.stringify(frame)),
       processQueuedTurn,
       getOrCreateScopedRuntime,
       handleApprovalResponseInput: async () => false,

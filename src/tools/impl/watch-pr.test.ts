@@ -2,19 +2,26 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type { apiRequest } from "@/backend/api/request";
 import {
   resolveBackendMode,
   setConfiguredBackendMode,
 } from "@/backend/backend-mode";
 import { checkPermission } from "@/permissions/checker";
+import WatchPRSchema from "@/tools/schemas/WatchPR.json";
 import { TOOL_DEFINITIONS } from "@/tools/tool-definitions";
 import { TOOLSET_CATALOG } from "@/tools/toolset-catalog";
-import { setMessageQueueAdder } from "@/utils/message-queue-bridge";
+import {
+  clearPendingMessages,
+  setMessageQueueAdder,
+} from "@/utils/message-queue-bridge";
 import { GitHubPullRequestSnapshotPending } from "./github-pull-request-cloud";
 import type { GitHubPullRequestSnapshot } from "./github-pull-request-types";
 import { backgroundProcesses } from "./process_manager";
 import { task_stop } from "./task-stop";
 import { watch_pr } from "./watch-pr";
+import { startCloudPullRequestWatch } from "./watch-pr-cloud";
 
 const url = "https://github.com/letta-ai/letta-code/pull/42";
 let previousManagedCloud: string | undefined;
@@ -60,12 +67,11 @@ afterEach(() => {
     delete process.env.LETTA_MANAGED_CLOUD_RUNTIME;
   else process.env.LETTA_MANAGED_CLOUD_RUNTIME = previousManagedCloud;
   setMessageQueueAdder(null);
+  clearPendingMessages();
   for (const process of backgroundProcesses.values()) {
     try {
       process.process.kill("SIGTERM");
-    } catch {
-      // Already stopped.
-    }
+    } catch {}
     if (process.outputFile && existsSync(process.outputFile)) {
       rmSync(process.outputFile, { force: true });
     }
@@ -171,64 +177,109 @@ describe("WatchPR background lifecycle", () => {
     }
   });
 
-  test("Cloud deadline aborts an in-flight poll and sends one scoped notification", async () => {
-    process.env.LETTA_MANAGED_CLOUD_RUNTIME = "1";
-    process.env.LETTA_MONITOR_MAX_TIMEOUT_SECONDS = "86400";
-    const realSetTimeout = globalThis.setTimeout;
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(
-      Object.assign(
-        (...[callback, ms, ...args]: Parameters<typeof setTimeout>) =>
-          realSetTimeout(callback, ms === 86_400_000 ? 50 : ms, ...args),
-        { __promisify__: realSetTimeout.__promisify__ },
-      ),
-    );
-    const queued: Array<{
-      text: string;
-      agentId?: string;
-      conversationId?: string;
-    }> = [];
-    setMessageQueueAdder((message) => queued.push(message));
-    let calls = 0;
-    let pollSignal: AbortSignal | undefined;
-    try {
+  test.each([
+    [0, 1, "open <1m, 1 submitted review"],
+    [5 * 86_400_000, 0, "open 5d, 0 submitted reviews"],
+  ])(
+    "reports open age and submitted reviews for a PR opened %dms ago",
+    async (age, count, expected) => {
       const result = await watch_pr(
+        { url },
         {
-          url,
-          parentScope: { agentId: "agent-cloud", conversationId: "conv-cloud" },
-        },
-        {
-          wait: async () => {},
-          fetchSnapshot: async (_ref, { signal }) => {
-            if (++calls === 1) return snapshot();
-            pollSignal = signal;
-            return new Promise((_resolve, reject) =>
-              signal?.addEventListener(
-                "abort",
-                () => reject(new Error("aborted")),
-                { once: true },
-              ),
-            );
-          },
+          fetchSnapshot: async () =>
+            snapshot({
+              createdAt: new Date(Date.now() - age).toISOString(),
+              submittedReviewCount: count,
+            }),
         },
       );
-      expect(result.persistent).toBe(false);
-      expect(result.content[0]?.text).toContain("24-hour");
-      await Bun.sleep(150);
-      expect(pollSignal?.aborted).toBe(true);
-      expect(backgroundProcesses.get(result.taskId)?.status).toBe("failed");
-      expect(calls).toBe(2);
-      expect(queued).toHaveLength(1);
-      expect(queued[0]).toMatchObject({
-        agentId: "agent-cloud",
-        conversationId: "conv-cloud",
-      });
-      expect(queued[0]?.text).toContain("24-hour Cloud sandbox limit");
-      expect(queued[0]?.text).toContain("re-arm it by calling WatchPR again");
-      expect(queued[0]?.text).toContain("Wake or cron");
-    } finally {
-      timers.mockRestore();
-    }
-  });
+      expect(result.content[0]?.text).toContain("Current state:");
+      expect(result.content[0]?.text).toContain(expected);
+    },
+  );
+
+  test.each([true, false])(
+    "Cloud deadline aborts an in-flight poll and sends one scoped notification (metadata: %s)",
+    async (withMetadata) => {
+      process.env.LETTA_MANAGED_CLOUD_RUNTIME = "1";
+      process.env.LETTA_MONITOR_MAX_TIMEOUT_SECONDS = "86400";
+      const realSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(
+        Object.assign(
+          (...[callback, ms, ...args]: Parameters<typeof setTimeout>) =>
+            realSetTimeout(callback, ms === 86_400_000 ? 50 : ms, ...args),
+          { __promisify__: realSetTimeout.__promisify__ },
+        ),
+      );
+      const queued: Array<{
+        text: string;
+        agentId?: string;
+        conversationId?: string;
+      }> = [];
+      setMessageQueueAdder((message) => queued.push(message));
+      let calls = 0;
+      let pollSignal: AbortSignal | undefined;
+      try {
+        const result = await watch_pr(
+          {
+            url,
+            parentScope: {
+              agentId: "agent-cloud",
+              conversationId: "conv-cloud",
+            },
+          },
+          {
+            wait: async () => {},
+            fetchSnapshot: async (_ref, { signal }) => {
+              if (++calls === 1) {
+                return snapshot(
+                  withMetadata
+                    ? {
+                        createdAt: new Date(
+                          Date.now() - 5 * 86_400_000,
+                        ).toISOString(),
+                        submittedReviewCount: 0,
+                      }
+                    : {},
+                );
+              }
+              pollSignal = signal;
+              return new Promise((_resolve, reject) =>
+                signal?.addEventListener(
+                  "abort",
+                  () => reject(new Error("aborted")),
+                  { once: true },
+                ),
+              );
+            },
+          },
+        );
+        expect(result.persistent).toBe(false);
+        expect(result.content[0]?.text).toContain("24-hour");
+        await Bun.sleep(150);
+        expect(pollSignal?.aborted).toBe(true);
+        expect(backgroundProcesses.get(result.taskId)?.status).toBe("failed");
+        expect(calls).toBe(2);
+        expect(queued).toHaveLength(1);
+        expect(queued[0]).toMatchObject({
+          agentId: "agent-cloud",
+          conversationId: "conv-cloud",
+        });
+        expect(queued[0]?.text).toContain("24-hour Cloud sandbox limit");
+        expect(queued[0]?.text).toContain("re-arm it by calling WatchPR again");
+        expect(queued[0]?.text).not.toContain("Wake or cron");
+        if (withMetadata) {
+          expect(queued[0]?.text).toContain(
+            "Last known PR state: letta-ai/letta-code#42 is open 5d, 0 submitted reviews.",
+          );
+        } else {
+          expect(queued[0]?.text).not.toContain("Last known PR state");
+        }
+      } finally {
+        timers.mockRestore();
+      }
+    },
+  );
 
   test("is exposed in every standard toolset as a read-only tool", () => {
     expect(TOOL_DEFINITIONS.WatchPR).toBeDefined();
@@ -436,57 +487,79 @@ describe("WatchPR background lifecycle", () => {
     });
   }
 
-  test("reports a sustained refresh error once and reports recovery", async () => {
-    let now = 0;
-    let fetchCount = 0;
-    const waits: number[] = [];
-    let output = "";
-    let earlyOutput = "";
-    const queued: string[] = [];
-    setMessageQueueAdder((message) => queued.push(message.text));
-
-    const result = await watch_pr(
-      { url },
-      {
-        now: () => now,
-        createOutputWriter: () => ({
-          append: (text) => {
-            output += text;
-            return true;
+  for (const failedPollCount of [5, 12]) {
+    test(`${failedPollCount} failed polls only notify about prolonged stale data`, async () => {
+      let now = 0;
+      let fetchCount = 0;
+      let output = "";
+      const waits: number[] = [];
+      const queued: string[] = [];
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      setMessageQueueAdder((message) => queued.push(message.text));
+      const result = await watch_pr(
+        { url },
+        {
+          now: () => now,
+          createOutputWriter: () => ({
+            append: (text) => {
+              output += text;
+              return true;
+            },
+          }),
+          fetchSnapshot: async () => {
+            fetchCount++;
+            if (fetchCount >= 2 && fetchCount <= failedPollCount + 1) {
+              throw new Error("GitHub temporarily unavailable");
+            }
+            return snapshot();
           },
-        }),
-        fetchSnapshot: async () => {
-          fetchCount += 1;
-          if (fetchCount >= 2 && fetchCount <= 6) {
-            throw new Error("GitHub temporarily unavailable");
-          }
-          return fetchCount >= 8 ? snapshot({ state: "MERGED" }) : snapshot();
+          wait: async (signal, milliseconds) => {
+            if (fetchCount > failedPollCount + 1) {
+              finish();
+              await new Promise<void>((_resolve, reject) => {
+                signal.addEventListener("abort", () => reject(signal.reason), {
+                  once: true,
+                });
+              });
+            }
+            waits.push(milliseconds);
+            now += milliseconds;
+          },
         },
-        wait: async (_signal, milliseconds) => {
-          if (waits.length === 3) earlyOutput = output;
-          now += milliseconds;
-          waits.push(milliseconds);
-          if (waits.length > 8) throw new Error("test loop escaped");
-        },
-      },
-    );
-
-    await Bun.sleep(250);
-    expect(earlyOutput).not.toContain("could not refresh");
-    const notifications = queued.join("\n");
-    expect(
-      queued.filter((notification) =>
-        notification.includes("could not refresh"),
-      ),
-    ).toHaveLength(1);
-    expect(notifications).toContain("recovered after 5 failed polls");
-    expect(output.match(/WatchPR could not refresh/g)).toHaveLength(1);
-    expect(output.match(/WatchPR recovered/g)).toHaveLength(1);
-    expect(waits).toEqual([
-      30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 30_000,
-    ]);
-    expect(backgroundProcesses.get(result.taskId)?.status).toBe("completed");
-  });
+      );
+      await finished;
+      await Bun.sleep(250);
+      await task_stop({ task_id: result.taskId });
+      expect(output.match(/\[poll error \d+\]/g)).toHaveLength(failedPollCount);
+      expect(output).toContain(
+        `[poll error ${failedPollCount}] GitHub temporarily unavailable`,
+      );
+      expect(output).not.toContain("could not refresh");
+      expect(output).not.toContain("recovered after");
+      if (failedPollCount === 5) {
+        expect(queued).toEqual([]);
+        expect(waits).toEqual([
+          30_000, 60_000, 120_000, 240_000, 300_000, 300_000,
+        ]);
+      } else {
+        expect(
+          output.match(/WatchPR hasn't received fresh PR data/g),
+        ).toHaveLength(1);
+        expect(
+          output.match(/WatchPR is receiving PR updates again/g),
+        ).toHaveLength(1);
+        expect(queued.join("\n")).toContain(
+          "WatchPR hasn't received fresh PR data for 30 minutes; still watching.",
+        );
+        expect(queued.join("\n")).toContain(
+          "WatchPR is receiving PR updates again.",
+        );
+      }
+    });
+  }
 
   test("requires a second same-head read before announcing readiness", async () => {
     const queued: string[] = [];
@@ -609,4 +682,84 @@ test("workflow completion stops the background task and records failed jobs and 
   expect(readFileSync(task?.outputFile ?? "", "utf8")).toContain(
     "Failed jobs/steps: build (compile)",
   );
+});
+
+test("WatchPR schema validates notes and allows omission", () => {
+  const validate = new AjvJsonSchemaValidator().getValidator(WatchPRSchema);
+  expect(validate({ url }).valid).toBe(true);
+  expect(validate({ url, note: "📝".repeat(2000) }).valid).toBe(true);
+  expect(validate({ url, note: "a".repeat(2001) }).valid).toBe(false);
+});
+
+test("WatchPR accepts a note at the schema limit and rejects a longer note", async () => {
+  const note = "📝".repeat(2000);
+  const fetchSnapshot = async () => snapshot();
+  const result = await watch_pr({ url, note }, { fetchSnapshot });
+  await task_stop({ task_id: result.taskId });
+  await expect(
+    watch_pr({ url, note: `${note}a` }, { fetchSnapshot }),
+  ).rejects.toThrow("at most 2000 characters");
+});
+
+test.each([
+  { note: "  Check the deploy  ", expected: { note: "Check the deploy" } },
+  { note: undefined, expected: {} },
+  { note: "  ", expected: {} },
+])(
+  "cloud WatchPR registration forwards note $note",
+  async ({ note, expected }) => {
+    const parentScope = { agentId: "agent-test", conversationId: "conv-test" };
+    const request: typeof apiRequest = async <T>(
+      method: string,
+      path: string,
+      body?: unknown,
+    ) => {
+      expect(method).toBe("POST");
+      expect(path).toBe("/v1/conversations/conv-test/cloud-monitors");
+      expect(body).toEqual({
+        description: expect.any(String),
+        source: {
+          type: "github_pull_request",
+          owner: "letta-ai",
+          repo: "letta-code",
+          number: 42,
+        },
+        timeout_ms: expect.any(Number),
+        ...expected,
+      });
+      return { id: "cloud-monitor" } as T;
+    };
+    const result = await startCloudPullRequestWatch(
+      { url, note, parentScope },
+      { enabled: () => true, request },
+    );
+    expect(result?.taskId).toBe("cloud-monitor");
+  },
+);
+
+test("cloud WatchPR renders age and reviews from the registration snapshot", async () => {
+  const request: typeof apiRequest = async <T>() =>
+    ({
+      id: "cloud-monitor",
+      initial_snapshot: {
+        ref: { owner: "letta-ai", repo: "letta-code", number: 42, url },
+        head_sha: "a".repeat(40),
+        created_at: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+        submitted_review_count: 0,
+        state: "OPEN",
+        checks: [],
+        check_attempts: [],
+        comments: [],
+        reviews: [],
+        review_threads: [],
+      },
+    }) as T;
+  const result = await startCloudPullRequestWatch(
+    {
+      url,
+      parentScope: { agentId: "agent-test", conversationId: "conv-test" },
+    },
+    { enabled: () => true, request },
+  );
+  expect(result?.content[0]?.text).toContain("open 5d, 0 submitted reviews");
 });

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   resolveChildSubagent,
   trackChildSend,
+  trackPersistedChildSend,
 } from "@/agent/subagents/child-send-tracking";
 import { resolveSubagentLauncher } from "@/agent/subagents/subagent-launcher";
 import { type Backend, getBackend } from "@/backend";
@@ -19,6 +20,7 @@ import {
   isProvenCloudApiShutdownRejection,
 } from "@/backend/api/conversation-enqueue";
 import { ApiRequestError } from "@/backend/api/request";
+import { resumeSubagentWriter } from "@/backend/api/subagents";
 import {
   getCurrentWorkingDirectory,
   getRuntimeActingUserAttribution,
@@ -28,8 +30,10 @@ import {
   getRuntimeExecutionEnv,
   type RuntimeExecutionSettings,
 } from "@/runtime-execution-settings";
+import { scrubSecretsFromString } from "@/tools/secret-substitution";
 import { debugLog } from "@/utils/debug";
 import { readSubagentDepth } from "@/utils/subagent-depth-env";
+import { sendAntigravityMessage } from "./antigravity-session";
 import { sendClaudeMessage } from "./claude-stream-session";
 import { sendCodexMessage } from "./codex-app-server";
 import { sendCursorMessage } from "./cursor-session";
@@ -41,14 +45,21 @@ import {
   scrubExternalWorkerResult,
 } from "./external-coding-agent";
 import { trackExternalFollowupCompletion } from "./external-coding-agent-task";
+import { resolveExternalCodingAgentSkillRoots } from "./external-skill-workspaces";
+import { modelOutputListeners } from "./external-tool-call";
 import {
   type NativeSessionCaptureReservation,
   reportNativeSessionCaptureFailure,
   reserveNativeSessionCapture,
 } from "./native-session-capture";
+import { readNativeSessionOwner } from "./native-session-owner";
 import { sendOpenCodeMessage } from "./opencode-session";
 import { getNextTaskId } from "./process_manager";
 import { sendRemoteExternalCodingAgentMessage } from "./remote-external-coding-agent";
+import { openExternalResumePersistence } from "./subagent-persistence";
+
+const QUEUED_NOTE =
+  "The worker is in a long tool call and hasn't stopped yet. Your message is queued and will be handled when it does; don't resend it.";
 
 interface SendAgentMessageArgs {
   message: string;
@@ -76,7 +87,6 @@ interface SendAgentMessageDeps {
   spawnLocal?: (command: string, args: string[]) => void;
 }
 
-/** CLI args that deliver a message on the local backend. */
 export function buildLocalSendArgs(
   destination: { agentId?: string; conversationId: string },
   message: string,
@@ -103,6 +113,7 @@ function spawnDetached(command: string, args: string[]): void {
     ),
     detached: true,
     stdio: "ignore",
+    windowsHide: true,
   });
   child.on("error", (error) =>
     debugLog("SendAgentMessage", "Local send failed to start", error),
@@ -143,7 +154,6 @@ async function finishFailedNativeStartCapture(
   }
 }
 
-/** Truncated or agent IDs would otherwise fail as an opaque 404. */
 function checkConversationId(id: string | undefined): void {
   if (!id || id === "default" || FULL_CONVERSATION_ID.test(id)) return;
   const shown = JSON.stringify(id);
@@ -159,7 +169,6 @@ function checkConversationId(id: string | undefined): void {
   }
 }
 
-/** A subagent's omitted destination is the conversation that launched it. */
 function resolveParentAddress(
   settings: RuntimeExecutionSettings | undefined,
 ): { agentId: string; conversationId: string } | undefined {
@@ -233,18 +242,30 @@ export async function send_agent_message(
             status: "accepted",
             agent_id: args.agent_id,
             delivery:
-              receipt.delivery === "steered" ? "remote/steer" : "remote/resume",
+              receipt.delivery === "queued"
+                ? "remote/queued"
+                : receipt.delivery === "steered"
+                  ? "remote/steer"
+                  : "remote/resume",
+            ...(receipt.delivery === "queued" ? { note: QUEUED_NOTE } : {}),
             ...(receipt.taskId ? { task_id: receipt.taskId } : {}),
             ...(receipt.outputFile ? { output_file: receipt.outputFile } : {}),
           }),
           status: "success",
         };
       }
+      const firstModelOutput = Promise.withResolvers<void>();
+      const outputListeners = modelOutputListeners(
+        {},
+        firstModelOutput.resolve,
+      );
       if (
+        externalTarget.type === "antigravity" ||
         externalTarget.type === "opencode" ||
         externalTarget.type === "cursor"
       ) {
         const messageOptions = {
+          ...outputListeners,
           sessionId: externalTarget.sessionId,
           prompt: args.message,
           parentAgentId: parentScope.agentId,
@@ -255,23 +276,65 @@ export async function send_agent_message(
           externalTarget.type === "cursor"
             ? await resolveExternalCodingAgentSecretEnv(parentScope.agentId)
             : {};
-        const receipt =
-          externalTarget.type === "cursor"
+        const worker =
+          externalTarget.type === "antigravity"
+            ? await buildExternalWorkerResumeEnv(
+                {
+                  parentAgentId: parentScope.agentId,
+                  actingUserId: getRuntimeActingUserAttribution(),
+                },
+                deps.workerEnv,
+              )
+            : undefined;
+        const traceContext = worker && {
+          secretValues: Object.values(worker.secretEnv),
+          parent_agent_id: parentScope.agentId,
+          parent_conversation_id: parentScope.conversationId,
+          task_id: getNextTaskId(),
+          actingUserId: getRuntimeActingUserAttribution(),
+        };
+        const receipt = worker
+          ? sendAntigravityMessage(
+              {
+                ...messageOptions,
+                traceContext,
+                resumeSessionId: externalTarget.sessionId,
+                mcpReminder: worker.mcpReminder,
+              },
+              worker.env,
+              worker.secretEnv,
+            )
+          : externalTarget.type === "cursor"
             ? await sendCursorMessage(
-                messageOptions,
+                {
+                  ...messageOptions,
+                  parentConversationId: parentScope.conversationId,
+                },
                 { ...process.env, ...secrets },
                 secrets,
               )
-            : await sendOpenCodeMessage(messageOptions);
+            : await sendOpenCodeMessage({
+                ...messageOptions,
+                skillRoots: resolveExternalCodingAgentSkillRoots(
+                  messageOptions.cwd,
+                  parentScope.agentId,
+                  undefined,
+                  deps.workerEnv?.env ?? process.env,
+                ),
+              });
         if (receipt.mode === "steered") {
           return {
             content: JSON.stringify({
               status: "accepted",
               agent_id: args.agent_id,
               delivery:
-                externalTarget.type === "cursor"
-                  ? "run/steer"
-                  : "session/abort+prompt",
+                externalTarget.type === "antigravity"
+                  ? "queued" in receipt && receipt.queued
+                    ? "queued"
+                    : "session/prompt"
+                  : externalTarget.type === "cursor"
+                    ? "run/steer"
+                    : "session/abort+prompt",
             }),
             status: "success",
           };
@@ -284,6 +347,7 @@ export async function send_agent_message(
           const tracked = (
             deps.trackExternalFollowup ?? trackExternalFollowupCompletion
           )({
+            taskId: traceContext?.task_id,
             type: externalTarget.type,
             agentId: args.agent_id as string,
             message: args.message,
@@ -291,6 +355,7 @@ export async function send_agent_message(
               ...parentScope,
               actingUserId: getRuntimeActingUserAttribution(),
             },
+            firstModelOutput: firstModelOutput.promise,
             completion: receipt.completion,
             interrupt: receipt.interrupt,
           });
@@ -309,7 +374,19 @@ export async function send_agent_message(
           throw error;
         }
       }
-      // A resumed worker process needs the same environment as a launch.
+      const cwd = getCurrentWorkingDirectory();
+      const owner = readNativeSessionOwner(
+        externalTarget.type === "codex" ? "codex" : "claude_code",
+        externalTarget.sessionId,
+      );
+      const skillRoots = resolveExternalCodingAgentSkillRoots(
+        cwd,
+        parentScope.agentId,
+        owner?.agentId === parentScope.agentId
+          ? owner.cloudSkillRepositories
+          : undefined,
+        deps.workerEnv?.env ?? process.env,
+      );
       const worker = await buildExternalWorkerResumeEnv(
         {
           parentAgentId: parentScope.agentId,
@@ -331,10 +408,18 @@ export async function send_agent_message(
           receipt = await (deps.sendCodexMessage ?? sendCodexMessage)(
             {
               traceContext,
+              openStatusWriter: openExternalResumePersistence(
+                parentScope.conversationId,
+                args.agent_id as string,
+                getRuntimeActingUserAttribution(),
+              ),
+              scrubText: (text) =>
+                scrubSecretsFromString(text, worker.secretEnv),
               threadId: externalTarget.sessionId,
               prompt: args.message,
               parentAgentId: parentScope.agentId,
-              cwd: getCurrentWorkingDirectory(),
+              cwd,
+              skillRoots,
               mcpReminder: worker.mcpReminder,
               signal: args.signal,
               beforeStart: async () => {
@@ -374,6 +459,20 @@ export async function send_agent_message(
             "Codex turn/start returned an incomplete background-task receipt",
           );
         }
+        if (receipt.mode === "continued") {
+          const output = receipt.lifecycle?.taskOutput;
+          return {
+            content: JSON.stringify({
+              status: "accepted",
+              agent_id: args.agent_id,
+              delivery: "turn/start",
+              turn_id: receipt.turnId,
+              task_id: output?.taskId,
+              output_file: output?.outputFile,
+            }),
+            status: "success",
+          };
+        }
         const completion = receipt.completion.then((result) =>
           scrubExternalWorkerResult(result, worker.secretEnv),
         );
@@ -384,6 +483,7 @@ export async function send_agent_message(
           )({
             taskId: traceContext.task_id,
             type: "codex",
+            lifecycle: receipt.lifecycle,
             agentId: args.agent_id as string,
             message: args.message,
             parentScope: {
@@ -422,10 +522,18 @@ export async function send_agent_message(
         receipt = await (deps.sendClaudeMessage ?? sendClaudeMessage)(
           {
             traceContext,
+            ...outputListeners,
+            openStatusWriter: openExternalResumePersistence(
+              parentScope.conversationId,
+              args.agent_id as string,
+              getRuntimeActingUserAttribution(),
+            ),
+            scrubText: (text) => scrubSecretsFromString(text, worker.secretEnv),
             sessionId: externalTarget.sessionId,
             prompt: args.message,
             parentAgentId: parentScope.agentId,
-            cwd: getCurrentWorkingDirectory(),
+            cwd,
+            skillRoots,
             mcpReminder: worker.mcpReminder,
             signal: args.signal,
             beforeStart: async () => {
@@ -454,7 +562,8 @@ export async function send_agent_message(
           content: JSON.stringify({
             status: "accepted",
             agent_id: args.agent_id,
-            delivery: "stream/interrupt",
+            delivery: receipt.queued ? "stream/queued" : "stream/interrupt",
+            ...(receipt.queued ? { note: QUEUED_NOTE } : {}),
           }),
           status: "success",
         };
@@ -474,12 +583,14 @@ export async function send_agent_message(
         )({
           taskId: traceContext.task_id,
           type: "claude-code",
+          sessionPersistsStatus: true,
           agentId: args.agent_id as string,
           message: args.message,
           parentScope: {
             ...parentScope,
             actingUserId: getRuntimeActingUserAttribution(),
           },
+          firstModelOutput: firstModelOutput.promise,
           completion,
           interrupt: receipt.interrupt,
           captureReservation,
@@ -566,23 +677,27 @@ export async function send_agent_message(
       },
       signal,
     );
-    // A child spawned by this agent keeps doing its work; show it as running.
-    // The receipt names the conversation's agent (older servers omit it, so
-    // fall back to the passed agent); with neither, tracking is skipped. The
-    // lookup never fails the send: it was already accepted.
     const child = receipt.agent_id
       ? await resolveChildSubagent(backend, receipt.agent_id, sender.agentId)
       : null;
+    const persistRun = resumeSubagentWriter(
+      sender.conversationId,
+      { conversation_id: receipt.conversation_id },
+      actingUserId,
+    );
     if (child) {
       (deps.trackChildSend ?? trackChildSend)({
         receipt,
         child,
+        ...(persistRun && { persistRun: persistRun.update }),
         prompt: args.message,
         parentScope: {
           agentId: sender.agentId,
           conversationId: sender.conversationId,
         },
       });
+    } else if (persistRun) {
+      trackPersistedChildSend(receipt, persistRun);
     }
     return {
       content: JSON.stringify({

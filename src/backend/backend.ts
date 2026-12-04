@@ -6,6 +6,7 @@ import type {
   Message,
   Run,
 } from "@letta-ai/letta-client/resources/agents/messages";
+import type { Conversation } from "@letta-ai/letta-client/resources/conversations/conversations";
 import { isManagedCloudRuntime } from "@/managed-cloud-runtime";
 import {
   type ChatGPTUsageSnapshot,
@@ -33,6 +34,10 @@ import {
   resolveBackendMode,
   setConfiguredBackendMode,
 } from "./backend-mode";
+import {
+  notifyConversationCompacted,
+  tapConversationCompaction,
+} from "./compaction-events";
 import { LocalBackend } from "./local/local-backend";
 import {
   getLocalBackendStorageDir as getLocalBackendStorageDirFromPaths,
@@ -129,9 +134,6 @@ function toApiConversationMessageListBody(
     return body;
   }
 
-  // The Backend contract uses chronological cursors: before always means older
-  // and after always means newer. The API interprets them relative to sort order,
-  // so descending requests need their cursor keys swapped at this boundary.
   return {
     ...body,
     before: body.after,
@@ -179,12 +181,8 @@ export interface BackendCapabilities {
   byokProviderRefresh: boolean;
   localModelCatalog: boolean;
   localMemfs: boolean;
-  /**
-   * Whether subagent turns can be routed to other computers (connected
-   * environments / Cloud sandboxes). Cloud-only: the environments API does
-   * not exist on local or self-hosted backends.
-   */
   environmentRouting: boolean;
+  streamResume: boolean;
 }
 
 export interface AgentSecret {
@@ -198,6 +196,7 @@ export interface Backend {
   retrieveAgent(
     agentId: string,
     options?: AgentRetrieveOptions,
+    requestOptions?: AgentRetrieveParams[2],
   ): Promise<Awaited<ReturnType<APIClient["agents"]["retrieve"]>>>;
 
   listAgents(
@@ -215,20 +214,17 @@ export interface Backend {
     options?: AgentUpdateOptions,
   ): Promise<Awaited<ReturnType<APIClient["agents"]["update"]>>>;
 
-  /** Null means a known non-Cloud API server; lookup errors must propagate. */
   retrieveReflectionConfig?(
     agentId: string,
     options?: { headers: Record<string, string> },
   ): Promise<CloudReflectionConfig | null>;
 
-  /** Cloud admission only; unsupported backends must not run local reflection. */
   enqueueReflectionRun?(
     agentId: string,
     request: ReflectionRunRequest,
     options?: { headers: Record<string, string> },
   ): Promise<ReflectionRunReceipt>;
 
-  /** Optional until every backend supports server-backed agent secrets. */
   listAgentSecrets?(agentId: string): Promise<AgentSecret[]>;
 
   createAgent(
@@ -241,6 +237,8 @@ export interface Backend {
     options?: ConversationRetrieveOptions,
   ): Promise<Awaited<ReturnType<APIClient["conversations"]["retrieve"]>>>;
 
+  listAllLocalConversations?(agentId?: string): Conversation[];
+
   listConversations(
     body?: ConversationListBody,
   ): Promise<Awaited<ReturnType<APIClient["conversations"]["list"]>>>;
@@ -250,11 +248,6 @@ export interface Backend {
     options?: ConversationCreateOptions,
   ): Promise<Awaited<ReturnType<APIClient["conversations"]["create"]>>>;
 
-  /**
-   * Optional agent-free conversation creation used by SDK query() runtimes.
-   * Backends that implement this must preserve `agent_id: null` rather than
-   * materializing a hidden worker agent.
-   */
   createEphemeralConversation?(body: {
     model: string;
     system: string;
@@ -265,7 +258,6 @@ export interface Backend {
     is_subagent?: boolean;
   }): Promise<Awaited<ReturnType<APIClient["conversations"]["create"]>>>;
 
-  /** Optional: not all backends support deleting conversations. */
   deleteConversation?(
     conversationId: string,
   ): Promise<Awaited<ReturnType<APIClient["conversations"]["delete"]>>>;
@@ -354,7 +346,6 @@ export interface Backend {
     runId?: string | null,
   ): Promise<Awaited<ReturnType<APIClient["agents"]["messages"]["cancel"]>>>;
 
-  /** Latest run created for this conversation, or null when none exists. */
   latestConversationRun(conversationId: string): Promise<Run | null>;
 
   retrieveRun(
@@ -384,6 +375,7 @@ interface APIBackendDeps {
 export class APIBackend implements Backend {
   get capabilities(): BackendCapabilities {
     return {
+      streamResume: true,
       remoteMemfs: true,
       serverSideToolManagement: true,
       serverSecrets: true,
@@ -391,10 +383,6 @@ export class APIBackend implements Backend {
       byokProviderRefresh: true,
       localModelCatalog: false,
       localMemfs: false,
-      // Environment routing only exists on Letta Cloud; an APIBackend pointed
-      // at a self-hosted or remote app server has no environments API. A
-      // Cloud sandbox may reach Cloud through another hostname, so its
-      // managed-runtime marker also counts.
       environmentRouting: isCloudServerUrl() || isManagedCloudRuntime(),
     };
   }
@@ -419,8 +407,14 @@ export class APIBackend implements Backend {
     return resolveClient();
   }
 
-  async retrieveAgent(agentId: string, options?: AgentRetrieveOptions) {
+  async retrieveAgent(
+    agentId: string,
+    options?: AgentRetrieveOptions,
+    requestOptions?: AgentRetrieveParams[2],
+  ) {
     const client = await this.getClient();
+    if (requestOptions)
+      return client.agents.retrieve(agentId, options, requestOptions);
     if (options !== undefined) {
       return client.agents.retrieve(agentId, options);
     }
@@ -570,7 +564,17 @@ export class APIBackend implements Backend {
     options?: ConversationMessageCompactOptions,
   ) {
     const client = await this.getClient();
-    return client.conversations.messages.compact(conversationId, body, options);
+    const result = await client.conversations.messages.compact(
+      conversationId,
+      body,
+      options,
+    );
+    notifyConversationCompacted({
+      backend: this,
+      conversationId,
+      agentId: body?.agent_id,
+    });
+    return result;
   }
 
   async listAgentMessages(
@@ -623,8 +627,6 @@ export class APIBackend implements Backend {
 
   async readChatGPTUsage(providerName: string, signal?: AbortSignal) {
     const client = await this.getClient();
-    // Use the same credentials/server as model selection. Do not reuse the
-    // provider selector's name-only cache across authenticated projects.
     const raw = await client.get<unknown>("/v1/providers/chatgpt-usage", {
       query: { provider_name: providerName },
       signal,
@@ -647,8 +649,6 @@ export class APIBackend implements Backend {
     if (
       contentType.split(";")[0]?.trim().toLowerCase() !== "text/event-stream"
     ) {
-      // A gateway can return HTTP 200 HTML while the API is down. Reject it
-      // before callers try to resume a run that never accepted this request.
       stream.controller.abort();
       throw new APIConnectionError({
         message: `Connection error: expected text/event-stream, received ${contentType || "no content type"} (HTTP ${response.status}).`,
@@ -679,7 +679,11 @@ export class APIBackend implements Backend {
     withClientUsageCost(stream, () =>
       conversationCostModel(client, conversationId, body?.agent_id),
     );
-    return stream;
+    return tapConversationCompaction(stream, {
+      backend: this,
+      conversationId,
+      agentId: body?.agent_id,
+    });
   }
 
   async cancelConversation(conversationIdOrAgentId: string) {
@@ -696,10 +700,6 @@ export class APIBackend implements Backend {
     _conversationId: string,
     _runId?: string | null,
   ): Promise<Awaited<ReturnType<APIClient["agents"]["messages"]["cancel"]>>> {
-    // The public conversations cancellation route cannot scope by run ID. Do
-    // not add a retrieve round-trip here: a run with agent_id:null still has no
-    // agent cancellation route, and waiting on that request would hold the
-    // listener's cancellation fence without making cancellation safer.
     throw new Error(
       "API backend does not support exact cancellation for conversations with agent_id:null",
     );
@@ -788,10 +788,6 @@ export function getBackend(): Backend {
   return backend;
 }
 
-/**
- * Get a backend instance for a specific mode without switching the global backend.
- * Useful for cross-backend operations like retrieving pinned agents from the other backend.
- */
 export function getBackendForMode(mode: BackendMode): Backend {
   return createBackendForMode(mode);
 }

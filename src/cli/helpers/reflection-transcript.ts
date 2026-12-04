@@ -17,10 +17,16 @@ import {
   type ConversationSearchResult,
   searchConversationsForBackend,
 } from "@/backend/conversation-search";
+import {
+  buildPayloadPath,
+  getAgentTranscriptRoot,
+  getReflectionTranscriptPaths,
+  type ReflectionTranscriptPaths,
+  removeAutoReflectionPayload,
+} from "@/cli/helpers/reflection-transcript-paths";
 import { getDirectoryLimits } from "@/utils/directory-limits";
 import { withFileLock } from "@/utils/file-lock";
 import { parseFrontmatter } from "@/utils/frontmatter";
-import { getTranscriptRoot } from "@/utils/transcript-paths";
 import type { Line } from "./accumulator";
 import { safeJsonParseOr } from "./safe-json-parse";
 
@@ -56,8 +62,8 @@ type TranscriptEntry =
       kind: "user" | "assistant" | "reasoning" | "error";
       text: string;
       captured_at: string;
-      source_line_id?: string; // local transcript row id; may be synthetic
-      source_message_id?: string; // canonical backend message.id when known
+      source_line_id?: string;
+      source_message_id?: string;
     }
   | {
       kind: "tool_call";
@@ -66,16 +72,9 @@ type TranscriptEntry =
       resultText?: string;
       resultOk?: boolean;
       captured_at: string;
-      source_line_id?: string; // local transcript row id; may be synthetic
-      source_message_id?: string; // canonical backend message.id when known
+      source_line_id?: string;
+      source_message_id?: string;
     };
-
-export interface ReflectionTranscriptPaths {
-  /** ~/.letta/transcripts/{agentId}/{conversationId}/ */
-  rootDir: string;
-  transcriptPath: string;
-  statePath: string;
-}
 
 export interface AutoReflectionPayload {
   payloadPath: string;
@@ -233,7 +232,6 @@ interface ParentMemoryFile {
 }
 
 interface ParentMemorySnapshotOptions {
-  /** Maximum characters for the full rendered parent memory preview. */
   maxChars?: number;
   memoryFormat?: LocalMemoryFormat;
 }
@@ -291,9 +289,7 @@ async function collectParentMemoryFiles(
           content,
           description,
         });
-      } catch {
-        // Skip unreadable files.
-      }
+      } catch {}
     }
   };
 
@@ -575,11 +571,6 @@ export async function buildParentMemorySnapshot(
   return lines.join("\n");
 }
 
-function sanitizePathSegment(segment: string): string {
-  const sanitized = segment.replace(/[^a-zA-Z0-9._-]/g, "_").trim();
-  return sanitized.length > 0 ? sanitized : "unknown";
-}
-
 const stateMutexes = new Map<string, Promise<unknown>>();
 
 function withStateLock<T>(
@@ -620,10 +611,6 @@ function countAssistantRows(entries: TranscriptEntry[]): number {
   return entries.filter((entry) => entry.kind === "assistant").length;
 }
 
-/**
- * Normalize a selected client-transcript fragment into the shared trajectory
- * record format consumed by reflection agents.
- */
 function normalizeReflectionTranscript(entries: TranscriptEntry[]): string {
   const transcript = entries.map((entry) => JSON.stringify(entry)).join("\n");
   const { records } = normalizeTranscript({
@@ -896,34 +883,6 @@ async function writeState(
   );
 }
 
-function buildPayloadPath(
-  rootDir: string,
-  kind: "auto" | "candidates" | "multi" | "slice",
-): string {
-  const nonce = Math.random().toString(36).slice(2, 8);
-  return join(rootDir, `payload-${kind}-${nonce}.json`);
-}
-
-function getAgentTranscriptRoot(agentId: string): string {
-  return join(getTranscriptRoot(), sanitizePathSegment(agentId));
-}
-
-export function getReflectionTranscriptPaths(
-  agentId: string,
-  conversationId: string,
-): ReflectionTranscriptPaths {
-  const rootDir = join(
-    getTranscriptRoot(),
-    sanitizePathSegment(agentId),
-    sanitizePathSegment(conversationId),
-  );
-  return {
-    rootDir,
-    transcriptPath: join(rootDir, "transcript.jsonl"),
-    statePath: join(rootDir, "state.json"),
-  };
-}
-
 export async function appendTranscriptDeltaJsonl(
   agentId: string,
   conversationId: string,
@@ -950,11 +909,6 @@ export async function appendTranscriptDeltaJsonl(
   });
 }
 
-/**
- * A transcript entry supplied by an external source adapter (e.g. converted
- * OpenHands events). Mirrors the on-disk TranscriptEntry shape, but
- * captured_at may be omitted (stamped at append time).
- */
 export type ExternalTranscriptEntry =
   | {
       kind: "user" | "assistant" | "reasoning" | "error";
@@ -999,12 +953,6 @@ function externalToTranscriptEntry(
   };
 }
 
-/**
- * Append externally-sourced transcript entries (already in transcript shape)
- * for later processing by a reflection pass. Entries whose source_message_id
- * already exists in the transcript are skipped, so repeated ingestion of an
- * overlapping event window is idempotent.
- */
 export async function appendExternalTranscriptEntries(
   agentId: string,
   conversationId: string,
@@ -1399,9 +1347,7 @@ export async function buildReflectionAutoPayload(options: {
         conversationSummaries.set(conversation.id, conversation.summary.trim());
       }
     }
-  } catch {
-    // Summaries are helpful metadata but not required for auto selection.
-  }
+  } catch {}
 
   const searchResultsByQuery = await Promise.allSettled(
     REFLECTION_AUTO_QUERIES.map(async ({ id, query }) => {
@@ -1664,10 +1610,14 @@ export async function buildAutoReflectionPayload(
     const transcript = normalizeReflectionTranscript(entries);
 
     const payloadPath = buildPayloadPath(paths.rootDir, "auto");
-    await writeFile(payloadPath, transcript, "utf-8");
-
-    state.last_reflection_started_at = new Date().toISOString();
-    await writeState(paths, state);
+    try {
+      await writeFile(payloadPath, transcript, "utf-8");
+      state.last_reflection_started_at = new Date().toISOString();
+      await writeState(paths, state);
+    } catch (error) {
+      await removeAutoReflectionPayload(agentId, conversationId, payloadPath);
+      throw error;
+    }
 
     return {
       payloadPath,
@@ -1870,7 +1820,7 @@ export async function buildMultiReflectionPayload(
 export async function finalizeAutoReflectionPayload(
   agentId: string,
   conversationId: string,
-  _payloadPath: string,
+  payloadPath: string,
   endSnapshotLine: number,
   success: boolean,
 ): Promise<void> {
@@ -1899,7 +1849,9 @@ export async function finalizeAutoReflectionPayload(
       state.last_reflection_succeeded_at = nowIso;
     }
     await writeState(paths, state);
-  });
+  }).finally(() =>
+    removeAutoReflectionPayload(agentId, conversationId, payloadPath),
+  );
 }
 
 export async function finalizeMultiReflectionPayload(

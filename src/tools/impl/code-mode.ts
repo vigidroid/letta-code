@@ -1,10 +1,12 @@
 import { rmSync } from "node:fs";
 import { INTERRUPTED_BY_USER } from "@/constants";
+import { getRuntimeContext } from "@/runtime-context";
 import { resolveForegroundYieldMs } from "@/tools/foreground-yield";
 import {
   createScriptToolScope,
   resolveScriptParentAgentId,
 } from "@/tools/script-tool-scope";
+import { retainToolContext } from "@/tools/tool-context-retention";
 import { formatWorkflowDuration } from "@/tools/workflow/format-stats";
 import { executeToolScript } from "@/tools/workflow/workflow-engine";
 import {
@@ -32,7 +34,6 @@ interface CodeModeArgs {
   run_in_background?: boolean;
   signal?: AbortSignal;
   parentScope?: { agentId: string; conversationId: string };
-  /** Test-only override; not exposed in the CodeMode tool schema. */
   foregroundYieldMs?: number;
 }
 
@@ -47,11 +48,6 @@ function truncateResult(text: string): string {
   return `${text.slice(0, MAX_NOTIFICATION_RESULT_CHARS - notice.length)}${notice}`;
 }
 
-/**
- * Tool composition without Workflow metadata, model calls, or SDK setup.
- * Backgrounding mirrors Bash: wait briefly, then yield a task whose
- * completion arrives as a task notification.
- */
 export async function code_mode(args: CodeModeArgs) {
   const {
     run_in_background = false,
@@ -64,8 +60,6 @@ export async function code_mode(args: CodeModeArgs) {
       status: "error",
     };
   }
-  // The turn's signal stops the script only while the call is in the
-  // foreground; once yielded, TaskStop aborts it.
   const controller = new AbortController();
   const forwardAbort = () => controller.abort(signal?.reason);
   if (!run_in_background) {
@@ -82,7 +76,11 @@ export async function code_mode(args: CodeModeArgs) {
   } catch (error) {
     signal?.removeEventListener("abort", forwardAbort);
     return {
-      content: error instanceof Error ? error.message : String(error),
+      content: controller.signal.aborted
+        ? INTERRUPTED_BY_USER
+        : error instanceof Error
+          ? error.message
+          : String(error),
       status: "error",
     };
   }
@@ -104,7 +102,6 @@ export async function code_mode(args: CodeModeArgs) {
     runtimeScope: args.parentScope,
   };
   backgroundProcesses.set(taskId, processState);
-  // Resolve now: by completion the launching turn may be gone.
   const notificationScope = resolveNotificationScope(args.parentScope);
 
   const output: string[] = [];
@@ -119,6 +116,7 @@ export async function code_mode(args: CodeModeArgs) {
       appendToOutputFile(outputFile, `${event.message}\n`);
     },
   })
+    .finally(retainToolContext(getRuntimeContext()?.toolContextId))
     .then((result): Outcome => {
       try {
         return { ok: true, text: JSON.stringify({ result, output }) };
@@ -178,8 +176,6 @@ export async function code_mode(args: CodeModeArgs) {
   };
 
   if (!run_in_background) {
-    // One-shot headless runs have no queue consumer to receive a
-    // notification, so there the script blocks until it settles.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const first = isQueueBridgeConnected()
       ? await Promise.race([

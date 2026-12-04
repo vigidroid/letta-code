@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { type CronTask, readCronFile } from "@/cron/cron-file";
+import { type CronTask, readCronFile } from "@/cron/cron-file.test-helpers";
 import {
   isSchedulerRunning,
   startScheduler,
@@ -13,22 +13,27 @@ const TEST_DIR = path.join(import.meta.dir, "__scheduler_lease_retry_tmp__");
 const origHome = process.env.LETTA_HOME;
 const origSandboxId = process.env.LETTA_MANAGED_CLOUD_RUNTIME;
 
+const originalDesktopMode = process.env.LETTA_DESKTOP_MODE;
+
 beforeEach(() => {
+  process.env.LETTA_DESKTOP_MODE = "1";
   rmSync(TEST_DIR, { recursive: true, force: true });
   mkdirSync(TEST_DIR, { recursive: true });
   process.env.LETTA_HOME = TEST_DIR;
   delete process.env.LETTA_MANAGED_CLOUD_RUNTIME;
 });
 
-afterEach(() => {
-  stopScheduler();
+afterEach(async () => {
+  if (originalDesktopMode === undefined) delete process.env.LETTA_DESKTOP_MODE;
+  else process.env.LETTA_DESKTOP_MODE = originalDesktopMode;
+  await stopScheduler();
   if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true });
   if (origHome) process.env.LETTA_HOME = origHome;
   else delete process.env.LETTA_HOME;
   if (origSandboxId) process.env.LETTA_MANAGED_CLOUD_RUNTIME = origSandboxId;
 });
 
-test("slow lease retry claims the scheduler once the lease frees", () => {
+test("slow lease retry claims the scheduler once the lease frees", async () => {
   const cronPath = path.join(TEST_DIR, "crons.json");
   writeFileSync(
     cronPath,
@@ -55,7 +60,7 @@ test("slow lease retry claims the scheduler once the lease frees", () => {
 
   const logged: string[] = [];
   try {
-    startScheduler(
+    await startScheduler(
       {} as ListenerTransport,
       {
         connectionId: "conn-slow-retry",
@@ -75,17 +80,15 @@ test("slow lease retry claims the scheduler once the lease frees", () => {
     expect(slowRetries).toHaveLength(1);
     expect(isSchedulerRunning()).toBe(false);
 
-    // Still held: retry stays silent.
-    slowRetries[0]?.();
+    await slowRetries[0]?.();
     expect(isSchedulerRunning()).toBe(false);
     expect(logged).toHaveLength(2);
 
-    // Lease frees: next slow retry claims it and logs once.
     writeFileSync(
       cronPath,
       JSON.stringify({ version: 1, scheduler_owner: null, tasks: [] }),
     );
-    slowRetries[0]?.();
+    await slowRetries[0]?.();
     expect(isSchedulerRunning()).toBe(true);
     expect(readCronFile().scheduler_owner?.pid).toBe(process.pid);
     expect(

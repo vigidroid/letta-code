@@ -1,5 +1,4 @@
 import WebSocket from "ws";
-import { clearMcpOriginatorTokens } from "@/agent/mcp-originator-tokens";
 import {
   setExplicitOrganizationId,
   warmOrganizationId,
@@ -14,17 +13,15 @@ import {
 } from "@/telemetry";
 import { loadTools } from "@/tools/manager";
 import { isDebugEnabled } from "@/utils/debug";
-import { sealStartupLogs } from "@/utils/startup-log-boundary";
+import { GroupedMap } from "@/utils/grouped-map";
+import { openConnectionInputJournal } from "@/websocket/listener/state/input-journal-runtime";
+import { bindJournalExecutor } from "@/websocket/listener/state/journal-executors";
 import {
   killAllTerminals,
   killListenerConnectionTerminals,
 } from "@/websocket/terminal-handler";
-import {
-  rejectPendingApprovalResolvers,
-  rejectPendingApprovalResolversForConnection,
-} from "./approval";
+import { rejectPendingApprovalResolversForConnection } from "./approval";
 import { resolveListenerReconnectAuth } from "./auth";
-import { disposeBrowserDeviceMcpOAuthOperationsForRuntime } from "./commands/browser-device-mcp-oauth";
 import {
   getOrCreateProcessTransport,
   isCurrentInitializedListenerConnection,
@@ -34,10 +31,9 @@ import {
 } from "./connection";
 import {
   cleanupListenerConnection,
-  closeListenerRuntimeConnections,
   createConnectionTurnProcessor,
 } from "./connection-lifecycle";
-import { completeInitialConnectionStartup } from "./connection-state-sync";
+import { connectionOwners } from "./connection-owners";
 import {
   CLOUD_ENVIRONMENT_NOT_FOUND_CLOSE_REASON,
   INITIAL_RETRY_DELAY_MS,
@@ -50,23 +46,16 @@ import {
   handleApprovalResponseInput,
   handleChangeDeviceStateInput,
 } from "./control-inputs";
-import {
-  clearPreparedTerminalPromotionTimers,
-  getOrCreateScopedRuntime,
-  promotePreparedInputTerminalsSafely,
-  restoreDurableQueuedInputs,
-} from "./conversation-runtime";
+import { getOrCreateScopedRuntime } from "./conversation-runtime";
 import { loadPersistedCwdMap } from "./cwd";
 import {
   createExternalToolNotificationState,
   installExternalToolBridge,
-  rejectPendingExternalToolCalls,
   rejectPendingExternalToolCallsForConnection,
-  resendPendingExternalToolCallsForConnection,
 } from "./external-tools";
 import { createFileCommandSession } from "./file-commands";
 import { createListenerSocket } from "./handshake-deadline";
-import { recordListenerPong, startListenerPongHeartbeat } from "./heartbeat";
+import { recordListenerPong } from "./heartbeat";
 import {
   getParsedRuntimeScope,
   stampInboundUserMessageOtids,
@@ -76,28 +65,20 @@ import {
   adoptListenerClientReplacement,
   createListenerClientReplacement,
 } from "./listener-replacement";
+import { stopRuntime } from "./listener-shutdown";
 import { runDetachedListenerTask, trackListenerError } from "./listener-task";
 import { createListenerMessageHandler } from "./message-router";
-import {
-  disposeListenerModAdapter,
-  reloadListenerModAdapter,
-} from "./mod-adapter";
+import { reloadListenerModAdapter } from "./mod-adapter";
 import { loadPersistedPermissionModeMap } from "./permission-mode";
 import {
   clearProcessServices,
   installProcessEventRouting,
-  invalidateProcessServices,
   waitForProcessServicesSlot,
 } from "./process-services";
 import { parseServerLifecycleMessage } from "./protocol-inbound";
-import {
-  recoverRecordedTurns,
-  scheduleRecordedTurnRecovery,
-} from "./recover-recorded-turn";
 import { revokeRecoveryClaims } from "./recovery-ownership";
 import { createRestoredQueuePumpWake } from "./restored-queue-pump";
 import {
-  clearConversationRuntimeState,
   clearRuntimeTimers,
   getActiveRuntime,
   safeEmitWsEvent,
@@ -118,7 +99,6 @@ import {
   shouldRecoverOrphanedControlClose,
   trackReconnectInFlight,
 } from "./split-stream-lifecycle";
-import { startListenerStartupDeadline } from "./startup-deadline";
 import { StartupFrameBuffer } from "./startup-frame-buffer";
 import {
   activateStartupIngress,
@@ -126,26 +106,26 @@ import {
   createReportedIngressHandler,
   handoffRequestlessStartupFrames,
   poisonCurrentStartupIngressOwner,
-  reserveStartupIngressOwner,
   waitForStartupOrAbort,
 } from "./startup-ingress";
-import { notifyStreamObserversRuntimeStopped } from "./stream-observers";
+import { reserveStartupIngressOwner } from "./startup-lineage";
+import {
+  restoreConnectionStartup,
+  type StartupRecoveryOptions,
+} from "./startup-recovery";
 import { replaySyncStateForRuntime } from "./sync-replay";
 import {
-  getListenerTransportKind,
   isListenerTransportOpen,
   type ListenerTransport,
   LocalListenerTransport,
 } from "./transport";
 import type {
   ConnectedListenerOptions,
-  ConnectedListenerRuntimeOptions,
   ListenerRuntime,
   ProcessQueuedTurn,
   StartListenerOptions,
 } from "./types";
 import { clearListenerWarmState } from "./warmup";
-import { stopAllWorktreeWatchers } from "./worktree-watcher";
 
 export function createRuntime(): ListenerRuntime {
   const bootWorkingDirectory = getCurrentWorkingDirectory();
@@ -199,135 +179,41 @@ export function createRuntime(): ListenerRuntime {
     secretsHydrationByAgent: new Map(),
     secretsHydrationFreshnessByAgent: new Map(),
     secretsDirtyAgents: new Set(),
-    pendingExternalToolCalls: new Map(),
+    pendingExternalToolCalls: new GroupedMap((call) => [call.connectionId]),
     agentMetadataByAgent: new Map(),
     lastEmittedStatus: null,
   };
 }
 
-export function stopRuntime(
-  runtime: ListenerRuntime,
-  suppressCallbacks: boolean,
-): void {
-  runtime.intentionallyClosed = true;
-  clearMcpOriginatorTokens();
-  disposeBrowserDeviceMcpOAuthOperationsForRuntime(runtime);
-  clearPreparedTerminalPromotionTimers(runtime);
-  revokeRecoveryClaims(runtime);
-  notifyStreamObserversRuntimeStopped(runtime);
-  disposeListenerModAdapter(runtime);
-  rejectPendingExternalToolCalls(runtime, "Listener runtime stopped");
-  invalidateProcessServices(runtime);
-  for (const conversationRuntime of runtime.conversationRuntimes.values()) {
-    rejectPendingApprovalResolvers(
-      conversationRuntime,
-      "Listener runtime stopped",
-    );
-    clearConversationRuntimeState(conversationRuntime);
-    conversationRuntime.queuedMessagesByItemId.clear();
-    conversationRuntime.queueRuntime?.clear("shutdown");
-  }
-  runtime.conversationRuntimes.clear();
-  closeListenerRuntimeConnections(runtime, suppressCallbacks);
-  runtime.processServicesReady = null;
-  runtime.processServicesReadyGeneration = null;
-  clearListenerWarmState(runtime);
-  runtime.reminderStateByConversation.clear();
-  runtime.skillSourcesByConversation.clear();
-  runtime.contextTrackerByConversation.clear();
-  runtime.systemPromptRecompileByConversation.clear();
-  runtime.queuedSystemPromptRecompileByConversation.clear();
-  stopAllWorktreeWatchers(runtime);
-}
+export { stopRuntime } from "./listener-shutdown";
 
 export async function startConnectedListenerRuntime(
   runtime: ListenerRuntime,
   transport: ListenerTransport,
   opts: ConnectedListenerOptions,
   processQueuedTurn: ProcessQueuedTurn,
-  options: ConnectedListenerRuntimeOptions & {
-    recoverRecordedWork?: typeof recoverRecordedTurns;
-    restoreDurableQueuedInputs?: typeof restoreDurableQueuedInputs;
-  } = {},
+  options: StartupRecoveryOptions = {},
 ): Promise<void> {
   if (runtime !== getActiveRuntime() || runtime.intentionallyClosed) return;
   const startupConnection = runtime.connections.get(opts.connectionId);
   if (!startupConnection || startupConnection.writer !== transport) return;
-  sealStartupLogs();
-  installExternalToolBridge(runtime);
-  // Avoid recurring lease-held messages when another process owns cron.
   const shouldStartCronScheduler =
     options.startCronScheduler !== false &&
     process.env.LETTA_DISABLE_CRON_SCHEDULER !== "1";
-  safeEmitWsEvent("recv", "lifecycle", {
-    type:
-      getListenerTransportKind(transport) === "websocket"
-        ? "_ws_open"
-        : "_local_open",
-  });
-  runtime.promotePreparedInputTerminals = () =>
-    promotePreparedInputTerminalsSafely(runtime);
-  const restoreQueuedInputs =
-    options.restoreDurableQueuedInputs ?? restoreDurableQueuedInputs;
-  runtime.restoreDurableQueuedInputs = () =>
-    runtime === getActiveRuntime() && !runtime.intentionallyClosed
-      ? restoreQueuedInputs(runtime)
-      : 0;
-  runtime.promotePreparedInputTerminals();
-  const isExactOpenConnection = (): boolean =>
-    runtime === getActiveRuntime() &&
-    runtime.connections.get(startupConnection.id) === startupConnection &&
-    !startupConnection.cancellation.signal.aborted &&
-    isListenerTransportOpen(startupConnection.writer);
-  if (options.startHeartbeat !== false) {
-    startListenerPongHeartbeat(runtime, transport, trackListenerError);
-  }
-  const heartbeat =
-    options.startHeartbeat !== false && runtime.heartbeatInterval;
-  const clearStartupDeadline = startListenerStartupDeadline(
+  const opening = openConnectionInputJournal(runtime, startupConnection);
+  if (opening && !(await opening)) return;
+  const ready = await restoreConnectionStartup(
     runtime,
-    transport,
+    startupConnection,
     opts,
-    options.startStartupDeadline,
+    options,
   );
-  let startupComplete = false;
-  try {
-    if (
-      !(await completeInitialConnectionStartup(
-        runtime,
-        startupConnection,
-        transport,
-        opts,
-        options,
-      ))
-    )
-      return;
-    // Establish durable authority before startup ingress can teleport work.
-    if (options.startProcessServices !== false) {
-      runtime.scheduleRecordedRecovery = () =>
-        scheduleRecordedTurnRecovery(runtime, options.recoverRecordedWork);
-      await (options.recoverRecordedWork ?? recoverRecordedTurns)(runtime);
-      restoreQueuedInputs(runtime);
-      if (!isExactOpenConnection()) return;
-    }
-    if (options.activateIngress && !(await options.activateIngress())) return;
-    if (!isExactOpenConnection()) return;
-    startupConnection.ingressReady = true;
-    await opts.onConnectionReady?.(startupConnection);
-    if (!isExactOpenConnection() || !startupConnection.ingressReady) return;
-    resendPendingExternalToolCallsForConnection(runtime, startupConnection);
-    startupComplete = true;
-  } finally {
-    clearStartupDeadline();
-    if (!startupComplete && heartbeat) {
-      clearInterval(heartbeat);
-      if (runtime.heartbeatInterval === heartbeat)
-        runtime.heartbeatInterval = null;
-    }
-  }
-  if (options.updateReconnectState) {
-    runtime.hasSuccessfulConnection = true;
-  }
+  if (
+    !ready ||
+    runtime !== getActiveRuntime() ||
+    !isCurrentInitializedListenerConnection(runtime, startupConnection)
+  )
+    return;
   if (options.startProcessServices === false) return;
   const scheduleNonEmptyQueuePumps = createRestoredQueuePumpWake(
     runtime,
@@ -353,7 +239,7 @@ export async function startConnectedListenerRuntime(
     });
 
     if (shouldStartCronScheduler) {
-      startCronScheduler(
+      await startCronScheduler(
         processTransport,
         opts as StartListenerOptions,
         processQueuedTurn,
@@ -379,14 +265,6 @@ export async function startConnectedListenerRuntime(
     }
   }
 }
-
-/**
- * Attach an already-open, locally accepted websocket to a listener runtime.
- *
- * Unlike the cloud listener client path, this helper does not reconnect on
- * close. It is intended for local app-server transports where the HTTP server
- * keeps running and the next client connection creates a fresh runtime.
- */
 
 export async function attachOpenListenerSocket(
   runtime: ListenerRuntime,
@@ -415,7 +293,10 @@ export async function attachOpenListenerSocket(
   const fileCommandSession = createFileCommandSession({
     socket,
     safeSocketSend,
-    runDetachedListenerTask,
+    runDetachedListenerTask: bindJournalExecutor(
+      runtime,
+      runDetachedListenerTask,
+    ),
   });
 
   installExternalToolBridge(runtime);
@@ -471,6 +352,11 @@ export async function attachOpenListenerSocket(
     { once: true },
   );
   socket.on("message", (data: WebSocket.RawData) => {
+    if (runtime.connections.get(opts.connectionId) !== connection) return;
+    if (parseServerLifecycleMessage(data)?.type === "pong") {
+      recordListenerPong(runtime, socket);
+      return;
+    }
     pendingStartupFrames.accept(data, handleIngressMessage);
   });
 
@@ -550,12 +436,13 @@ export async function attachOpenListenerSocket(
           ),
         () =>
           claimRequestlessStartupFrameHandoff(runtime, connection.startupOwner),
+        (scope) => connection.prepareIngressScope?.(scope),
+        socket,
       ),
     },
   );
 }
 
-/** Start the listener WebSocket client with automatic retry. */
 export async function startListenerClient(
   opts: StartListenerOptions,
 ): Promise<void> {
@@ -594,10 +481,6 @@ export interface StartLocalChannelListenerOptions {
   onLog?: StartListenerOptions["onLog"];
   onWsEvent?: StartListenerOptions["onWsEvent"];
 }
-/**
- * Start a listener runtime for local channel adapters without environment
- * registration or a remote WebSocket server.
- */
 export async function startLocalChannelListener(
   opts: StartLocalChannelListenerOptions,
 ): Promise<void> {
@@ -660,7 +543,6 @@ async function connectWithRetry(
   const elapsedTime = Date.now() - startTime;
   if (attempt > 0) {
     if (elapsedTime >= MAX_RETRY_DURATION_MS) {
-      // Established sessions re-register after the retry window expires.
       if (runtime.everConnected && opts.onNeedsReregister) {
         rejectPendingExternalToolCallsForConnection(
           runtime,
@@ -705,7 +587,6 @@ async function connectWithRetry(
     return;
   }
   const apiKey = auth.apiKey;
-  // Best effort, cached, never awaited: lets agent shells see LETTA_ORGANIZATION_ID.
   void warmOrganizationId();
 
   const url = new URL(opts.wsUrl);
@@ -731,14 +612,16 @@ async function connectWithRetry(
   const fileCommandSession = createFileCommandSession({
     socket,
     safeSocketSend,
-    runDetachedListenerTask,
+    runDetachedListenerTask: bindJournalExecutor(
+      runtime,
+      runDetachedListenerTask,
+    ),
   });
 
   runtime.socket = socket;
   runtime.streamSocket = streamSocket;
   const transport = socket;
   const processQueuedTurn = createConnectionTurnProcessor(runtime);
-  // Reserve the lineage before accepting frames.
   const startupOwner = reserveStartupIngressOwner(runtime, opts);
   const handleMessage = createListenerMessageHandler({
     runtime,
@@ -844,6 +727,8 @@ async function connectWithRetry(
                   isListenerTransportOpen(connection.writer),
               ),
             () => claimRequestlessStartupFrameHandoff(runtime, startupOwner),
+            (scope) => connection.prepareIngressScope?.(scope),
+            socket,
           ),
         },
       );
@@ -861,11 +746,11 @@ async function connectWithRetry(
   });
 
   socket.on("message", (data: WebSocket.RawData) => {
+    if (!isCurrentSocketPair(runtime, socket, streamSocket)) return;
     if (parseServerLifecycleMessage(data)?.type === "pong") {
       recordListenerPong(runtime, socket);
       return;
     }
-    if (!isCurrentSocketPair(runtime, socket, streamSocket)) return;
     pendingStartupFrames.accept(data, handleMessage);
   });
 
@@ -885,7 +770,6 @@ async function connectWithRetry(
     });
     fileCommandSession.dispose();
     const reasonText = reason.toString();
-    // Fencing 1008s can supersede us without a prior replacement close.
     const terminalClose =
       runtime.intentionallyClosed ||
       (code === 1008 &&
@@ -896,7 +780,9 @@ async function connectWithRetry(
     }
     clearRuntimeTimers(runtime);
     if (!terminalClose) {
-      for (const conversationRuntime of runtime.conversationRuntimes.values()) {
+      for (const conversationRuntime of connectionOwners(runtime)
+        .approvalsByConnection.get(opts.connectionId)
+        ?.keys() ?? []) {
         rejectPendingApprovalResolversForConnection(
           conversationRuntime,
           opts.connectionId,
@@ -931,7 +817,6 @@ async function connectWithRetry(
     runtime.streamSocket = null;
     runtime.streamTransport = null;
     if (code === 1008 && !terminalClose && opts.onNeedsReregister) {
-      // Cloud external responses are routed to the old connection generation server-side.
       rejectPendingExternalToolCallsForConnection(
         runtime,
         opts.connectionId,
@@ -949,7 +834,6 @@ async function connectWithRetry(
       else opts.onDisconnected();
       return;
     }
-    // If we had connected before, restart backoff from zero for this outage window.
     const nextAttempt = runtime.hasSuccessfulConnection ? 0 : attempt + 1;
     const nextStartTime = runtime.hasSuccessfulConnection
       ? Date.now()
@@ -973,17 +857,14 @@ async function connectWithRetry(
     if (isDebugEnabled()) {
       console.error("[Listen] WebSocket error:", error);
     }
-    // Error triggers close(), which handles retry logic.
   });
 }
 
-/** Check if listener is currently active. */
 export function isListenerActive(): boolean {
   const runtime = getActiveRuntime();
   return runtime !== null && runtime.transport !== null;
 }
 
-/** Stop the active listener connection. */
 export function stopListenerClient(): void {
   const runtime = getActiveRuntime();
   if (!runtime) {

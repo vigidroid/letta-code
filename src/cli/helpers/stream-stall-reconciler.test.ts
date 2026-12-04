@@ -1,19 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createStreamStallReconciler } from "@/cli/helpers/stream-stall-reconciler";
 
-/**
- * Regression tests for the mid-stream stall reconciler.
- *
- * Production failure mode: a turn's message stream goes silent BEFORE the
- * terminal SSE sequence (dead socket, lost frames). The run completes
- * server-side — e.g. with requires_approval and a pending approval request —
- * but the client iterator neither yields nor throws, so the turn wedges in
- * PROCESSING_API_RESPONSE with zero executing tools and the approval never
- * surfaces. The reconciler detects sustained silence (the server pings every
- * ~20s, so silence means a dead read), confirms the run ended server-side,
- * and aborts the dead read so the resume path replays the lost tail.
- */
-
 const originalInterval = process.env.LETTA_STREAM_STALL_RECONCILE_MS;
 const originalStatusTimeout = process.env.LETTA_STREAM_STALL_STATUS_TIMEOUT_MS;
 
@@ -36,6 +23,8 @@ function waitMs(ms: number): Promise<void> {
 
 type ReconcilerHarness = {
   reconciler: ReturnType<typeof createStreamStallReconciler>;
+  httpReadAborted: Promise<void>;
+  secondStatusLookup: Promise<void>;
   aborts: () => number;
   statusCalls: () => number;
 };
@@ -47,6 +36,8 @@ function makeReconciler(options: {
   status?: string | null | (() => string | null);
   statusError?: boolean;
 }): ReconcilerHarness {
+  const httpReadAborted = Promise.withResolvers<void>();
+  const secondStatusLookup = Promise.withResolvers<void>();
   let abortCount = 0;
   let statusCallCount = 0;
   const reconciler = createStreamStallReconciler({
@@ -55,6 +46,9 @@ function makeReconciler(options: {
     canResumeWithoutRunId: () => options.canResumeWithoutRunId ?? false,
     retrieveRunStatus: async () => {
       statusCallCount += 1;
+      if (statusCallCount === 2) {
+        secondStatusLookup.resolve();
+      }
       if (options.statusError) {
         throw new Error("lookup failed");
       }
@@ -64,10 +58,13 @@ function makeReconciler(options: {
     },
     abortHttpRead: () => {
       abortCount += 1;
+      httpReadAborted.resolve();
     },
   });
   return {
     reconciler,
+    httpReadAborted: httpReadAborted.promise,
+    secondStatusLookup: secondStatusLookup.promise,
     aborts: () => abortCount,
     statusCalls: () => statusCallCount,
   };
@@ -77,43 +74,55 @@ describe("createStreamStallReconciler", () => {
   test("aborts the dead read when the run completed server-side", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
     const harness = makeReconciler({ runId: "run-1", status: "completed" });
-    harness.reconciler.arm();
-    await waitMs(60);
-    expect(harness.aborts()).toBe(1);
-    expect(harness.reconciler.fired()).toBe(true);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await harness.httpReadAborted;
+      expect(harness.aborts()).toBe(1);
+      expect(harness.reconciler.fired()).toBe(true);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("keeps waiting while the run is still active server-side", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
     const harness = makeReconciler({ runId: "run-1", status: "running" });
-    harness.reconciler.arm();
-    await waitMs(70);
-    expect(harness.aborts()).toBe(0);
-    expect(harness.reconciler.fired()).toBe(false);
-    // It re-armed and kept checking rather than giving up.
-    expect(harness.statusCalls()).toBeGreaterThanOrEqual(2);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await harness.secondStatusLookup;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(harness.aborts()).toBe(0);
+      expect(harness.reconciler.fired()).toBe(false);
+      expect(harness.statusCalls()).toBeGreaterThanOrEqual(2);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("reconnects when the status lookup fails", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
     const harness = makeReconciler({ runId: "run-1", statusError: true });
-    harness.reconciler.arm();
-    await waitMs(50);
-    expect(harness.aborts()).toBe(1);
-    expect(harness.statusCalls()).toBe(1);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await harness.httpReadAborted;
+      expect(harness.aborts()).toBe(1);
+      expect(harness.statusCalls()).toBe(1);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("keeps waiting without a run id or OTID", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
     const harness = makeReconciler({ runId: null, status: "completed" });
-    harness.reconciler.arm();
-    await waitMs(50);
-    expect(harness.aborts()).toBe(0);
-    expect(harness.statusCalls()).toBe(0);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await waitMs(50);
+      expect(harness.aborts()).toBe(0);
+      expect(harness.statusCalls()).toBe(0);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("reconnects without a run id when OTID replay is available", async () => {
@@ -122,18 +131,21 @@ describe("createStreamStallReconciler", () => {
       runId: null,
       canResumeWithoutRunId: true,
     });
-    harness.reconciler.arm();
-    await waitMs(50);
-    expect(harness.aborts()).toBe(1);
-    expect(harness.statusCalls()).toBe(0);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await harness.httpReadAborted;
+      expect(harness.aborts()).toBe(1);
+      expect(harness.statusCalls()).toBe(0);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("times out a hung status lookup before reconnecting", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "10";
     process.env.LETTA_STREAM_STALL_STATUS_TIMEOUT_MS = "15";
-    let abortCount = 0;
-    let statusSignalAborted = false;
+    const events: string[] = [];
+    const httpReadAborted = Promise.withResolvers<void>();
     const reconciler = createStreamStallReconciler({
       getRunId: () => "run-1",
       getStopReason: () => null,
@@ -143,22 +155,25 @@ describe("createStreamStallReconciler", () => {
           signal.addEventListener(
             "abort",
             () => {
-              statusSignalAborted = true;
+              events.push("status lookup aborted");
               reject(signal.reason);
             },
             { once: true },
           );
         }),
       abortHttpRead: () => {
-        abortCount += 1;
+        events.push("HTTP read aborted");
+        httpReadAborted.resolve();
       },
     });
 
-    reconciler.arm();
-    await waitMs(50);
-    expect(statusSignalAborted).toBe(true);
-    expect(abortCount).toBe(1);
-    reconciler.clear();
+    try {
+      reconciler.arm();
+      await httpReadAborted.promise;
+      expect(events).toEqual(["status lookup aborted", "HTTP read aborted"]);
+    } finally {
+      reconciler.clear();
+    }
   });
 
   test("defers to the terminal-EOF guard once stop_reason arrived", async () => {
@@ -168,82 +183,110 @@ describe("createStreamStallReconciler", () => {
       stopReason: "end_turn",
       status: "completed",
     });
-    harness.reconciler.arm();
-    await waitMs(60);
-    expect(harness.aborts()).toBe(0);
-    expect(harness.statusCalls()).toBe(0);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await waitMs(60);
+      expect(harness.aborts()).toBe(0);
+      expect(harness.statusCalls()).toBe(0);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("chunk arrival re-arms instead of firing", async () => {
-    process.env.LETTA_STREAM_STALL_RECONCILE_MS = "40";
+    process.env.LETTA_STREAM_STALL_RECONCILE_MS = "150";
     const harness = makeReconciler({ runId: "run-1", status: "completed" });
-    harness.reconciler.arm();
-    await waitMs(25);
-    harness.reconciler.arm(); // chunk arrived
-    await waitMs(25);
-    // 50ms total elapsed but never 40ms of continuous silence.
-    expect(harness.aborts()).toBe(0);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await waitMs(60);
+      harness.reconciler.arm();
+      await waitMs(110);
+      expect(harness.aborts()).toBe(0);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("clear() cancels a pending timer", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
     const harness = makeReconciler({ runId: "run-1", status: "completed" });
-    harness.reconciler.arm();
-    harness.reconciler.clear();
-    await waitMs(50);
-    expect(harness.aborts()).toBe(0);
-    expect(harness.statusCalls()).toBe(0);
+    try {
+      harness.reconciler.arm();
+      harness.reconciler.clear();
+      await waitMs(50);
+      expect(harness.aborts()).toBe(0);
+      expect(harness.statusCalls()).toBe(0);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("does not double-fire after aborting once", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "15";
     const harness = makeReconciler({ runId: "run-1", status: "completed" });
-    harness.reconciler.arm();
-    await waitMs(40);
-    harness.reconciler.arm(); // stray re-arm after firing must be a no-op
-    await waitMs(40);
-    expect(harness.aborts()).toBe(1);
-    harness.reconciler.clear();
+    try {
+      harness.reconciler.arm();
+      await harness.httpReadAborted;
+      harness.reconciler.arm();
+      await waitMs(40);
+      expect(harness.aborts()).toBe(1);
+    } finally {
+      harness.reconciler.clear();
+    }
   });
 
   test("activity during a status lookup invalidates its result", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
-    let resolveStatus!: (status: string) => void;
-    const statusPromise = new Promise<string>((resolve) => {
-      resolveStatus = resolve;
-    });
+    const firstLookupStarted = Promise.withResolvers<void>();
+    const firstStatus = Promise.withResolvers<string>();
+    const secondLookupStarted = Promise.withResolvers<void>();
+    let statusCalls = 0;
     let abortCount = 0;
     const reconciler = createStreamStallReconciler({
       getRunId: () => "run-1",
       getStopReason: () => null,
       canResumeWithoutRunId: () => false,
-      retrieveRunStatus: async () => statusPromise,
+      retrieveRunStatus: async () => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstLookupStarted.resolve();
+          return firstStatus.promise;
+        }
+        secondLookupStarted.resolve();
+        return "running";
+      },
       abortHttpRead: () => {
         abortCount += 1;
       },
     });
 
-    reconciler.arm();
-    await waitMs(25);
-    reconciler.arm();
-    resolveStatus("completed");
-    await waitMs(10);
-    expect(abortCount).toBe(0);
-    reconciler.clear();
+    try {
+      reconciler.arm();
+      await firstLookupStarted.promise;
+      reconciler.arm();
+      firstStatus.resolve("completed");
+      await secondLookupStarted.promise;
+      expect(abortCount).toBe(0);
+    } finally {
+      reconciler.clear();
+    }
   });
 
   test("status resolved after stop_reason arrival does not abort", async () => {
     process.env.LETTA_STREAM_STALL_RECONCILE_MS = "20";
+    const stopReasonChecked = Promise.withResolvers<void>();
     let stopReason: string | null = null;
     let abortCount = 0;
     const reconciler = createStreamStallReconciler({
       getRunId: () => "run-1",
-      getStopReason: () => stopReason,
+      getStopReason: () => {
+        if (stopReason !== null) {
+          stopReasonChecked.resolve();
+        }
+        return stopReason;
+      },
       canResumeWithoutRunId: () => false,
       retrieveRunStatus: async () => {
-        // The terminal chunk lands while the status lookup is in flight.
         stopReason = "requires_approval";
         return "completed";
       },
@@ -251,9 +294,12 @@ describe("createStreamStallReconciler", () => {
         abortCount += 1;
       },
     });
-    reconciler.arm();
-    await waitMs(60);
-    expect(abortCount).toBe(0);
-    reconciler.clear();
+    try {
+      reconciler.arm();
+      await stopReasonChecked.promise;
+      expect(abortCount).toBe(0);
+    } finally {
+      reconciler.clear();
+    }
   });
 });

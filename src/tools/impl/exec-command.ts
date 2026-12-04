@@ -30,6 +30,7 @@ import {
   buildPowerShellCommand,
   buildShellLaunchers,
   selectAvailableShellLauncher,
+  withStrictShellPrelude,
 } from "./shell-launchers.js";
 import {
   type RunningShellProcess,
@@ -62,11 +63,6 @@ interface ExecCommandArgs {
   yield_time_ms?: number;
   max_output_tokens?: number;
   login?: boolean;
-  // Upstream Codex also exposes sandbox-escalation fields here:
-  // sandbox_permissions, justification, prefix_rule, additional_permissions.
-  // Letta Code intentionally omits them from the model-facing schema because
-  // this harness has no Codex sandbox override / permission-profile layer;
-  // the regular Letta Code approval system still gates command execution.
   signal?: AbortSignal;
   onOutput?: (chunk: string, stream: "stdout" | "stderr") => void;
   secretEnv?: Record<string, string>;
@@ -386,29 +382,36 @@ function buildExplicitShellLauncher(
   return [shell, shellCommandFlag(shell, login), cmd];
 }
 
-function buildExecLaunchers(args: ExecCommandArgs): string[][] {
+function buildExecLaunchers(
+  args: ExecCommandArgs,
+  env: NodeJS.ProcessEnv,
+): string[][] {
   const login = args.login ?? true;
   const envAliases =
     args.secretEnv || args.variableEnv
       ? Object.keys({ ...args.variableEnv, ...args.secretEnv })
       : undefined;
-  if (!args.shell?.trim() || isPowerShell(args.shell)) {
+  const shell = args.shell?.trim();
+  if (!shell || isPowerShell(shell)) {
     assertSafeWindowsCommand(args.cmd, {
       cwd: resolveShellWorkdir(args.workdir),
-      env: { ...getShellEnv(), ...args.variableEnv, ...args.secretEnv },
+      env,
     });
   }
-  if (args.shell?.trim()) {
+  if (shell) {
     return [
       buildExplicitShellLauncher(
-        args.shell.trim(),
-        args.cmd,
+        shell,
+        /^(bash|zsh)$/.test(path.basename(shell))
+          ? withStrictShellPrelude(args.cmd, env)
+          : args.cmd,
         login,
         envAliases,
       ),
     ];
   }
   return buildShellLaunchers(args.cmd, {
+    env,
     login,
     powershellEnvAliases: envAliases,
   });
@@ -419,9 +422,6 @@ function createSessionOutputAppender(params: {
   outputFile: string;
 }): (text: string, stream: "stdout" | "stderr") => void {
   return (text: string, stream: "stdout" | "stderr") => {
-    // The per-stream scrubber holds back potential partial secret matches so
-    // a credential split across output chunks stays redacted in the session
-    // buffer and the output file.
     const sanitizedText = params.session.streamScrubbers[stream].push(text);
     if (!sanitizedText) return;
     appendSessionOutput(params.session, sanitizedText, stream);
@@ -441,9 +441,7 @@ function createSessionOutputAppender(params: {
       if (bgProc) {
         try {
           bgProc.process.kill("SIGTERM");
-        } catch {
-          // Process may have already exited.
-        }
+        } catch {}
       }
     }
   };
@@ -502,12 +500,6 @@ function notifyExecCompletion(session: ExecSession): void {
   });
 }
 
-/**
- * Emit any bytes the stream scrubbers held back as potential partial secret
- * matches. The process's completion promise settles after its final output
- * events, so on session close/fail this is the last chance to route the
- * remainder into the same sinks as ordinary output.
- */
 function flushSessionStreamScrubbers(session: ExecSession): void {
   for (const stream of ["stdout", "stderr"] as const) {
     const rest = session.streamScrubbers[stream].flush();
@@ -529,7 +521,6 @@ function markSessionFailed(session: ExecSession, detail: string): void {
     scheduleBackgroundProcessCleanup(session.id);
   }
   notifyExecCompletion(session);
-  // Publish even when the notification was suppressed or deferred.
   if (bgProcess) notifyBackgroundProcessStateChanged(bgProcess.runtimeScope);
   scheduleExecSessionCleanup(session.id);
 }
@@ -557,7 +548,6 @@ function markSessionClosed(
     scheduleBackgroundProcessCleanup(session.id);
   }
   notifyExecCompletion(session);
-  // Publish even when the notification was suppressed or deferred.
   if (bgProcess) notifyBackgroundProcessStateChanged(bgProcess.runtimeScope);
   scheduleExecSessionCleanup(session.id);
 }
@@ -618,32 +608,32 @@ function resolveShellWorkdir(workdir?: string): string {
 }
 
 async function startExecSession(args: ExecCommandArgs): Promise<ExecSession> {
-  assertBackgroundProcessCapacity();
-
   const id = getNextExecSessionId();
-  const outputFile = createBackgroundOutputFile(`exec_${id}`);
   const cwd = resolveShellWorkdir(args.workdir);
-  const env = { ...getShellEnv(), ...args.variableEnv, ...args.secretEnv };
+  const env = {
+    ...(await getShellEnv(args.signal, cwd)),
+    ...args.variableEnv,
+    ...args.secretEnv,
+  };
   const redactions = captureSecretRedactions(
     args.parentScope?.agentId,
     args.secretEnv ?? {},
   );
-  const launchers = buildExecLaunchers(args);
-  const rawLauncher = selectAvailableShellLauncher(launchers, env);
+  const launchers = buildExecLaunchers(args, env);
+  const rawLauncher = await selectAvailableShellLauncher(launchers, env);
   if (!rawLauncher) {
     throw new Error("Command must be a non-empty string");
   }
-  // Confine the session (pipe or PTY) under the cross-agent shell sandbox.
-  // The spawn helpers re-note the launcher for worktree ownership, but the
-  // wrapper hides the inner shell from that inspection, so note the unwrapped
-  // launcher here first.
-  const sandboxed = applyShellSandbox(rawLauncher, cwd, env);
+  const sandboxed = await applyShellSandbox(rawLauncher, cwd, env);
   if (sandboxed.backend) {
     noteExpectedWorktreeForLauncher(rawLauncher, cwd);
   }
   const launcher = sandboxed.launcher;
   const spawnEnv = sandboxed.env;
 
+  args.signal?.throwIfAborted();
+  assertBackgroundProcessCapacity();
+  const outputFile = createBackgroundOutputFile(`exec_${id}`);
   const session: ExecSession = {
     id,
     command: args.cmd,
@@ -703,9 +693,7 @@ async function startExecSession(args: ExecCommandArgs): Promise<ExecSession> {
   if (session.status !== "running") {
     try {
       runningProcess.process.kill("SIGTERM");
-    } catch {
-      // Process may have already exited.
-    }
+    } catch {}
     scheduleBackgroundProcessCleanup(id);
   }
 

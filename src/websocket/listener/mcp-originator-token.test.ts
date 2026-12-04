@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import type WebSocket from "ws";
-import { resetMcpOriginatorAuthority } from "@/agent/mcp-originator-authority";
+import * as authority from "@/agent/mcp-originator-authority";
 import {
   clearMcpOriginatorTokens,
   deleteMcpOriginatorToken,
@@ -9,6 +10,7 @@ import {
   setMcpOriginatorToken,
 } from "@/agent/mcp-originator-tokens";
 import { createBuffers } from "@/cli/helpers/accumulator";
+import * as errorReporting from "@/telemetry/error-reporting";
 import { clearExternalTools } from "@/tools/manager";
 import {
   markListenerConnectionInitialized,
@@ -27,7 +29,7 @@ import { safeSocketSend } from "./socket-send";
 import type { ListenerTransport } from "./transport";
 import { createTurnCorrelation } from "./turn-correlation";
 import { createTurnDurabilityOwnership } from "./turn-durability-ownership";
-import { createTurnFinalizer } from "./turn-finalizer";
+import { applyTurnOriginSwap, createTurnFinalizer } from "./turn-finalizer";
 import type {
   IncomingMessage,
   ListenerRuntime,
@@ -72,9 +74,11 @@ function initializeMockConnection(
   });
 }
 
-async function waitFor(predicate: () => boolean): Promise<void> {
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (predicate()) {
+    if (await predicate()) {
       return;
     }
     await Bun.sleep(1);
@@ -119,11 +123,6 @@ function inputFrame(
   fields: Record<string, unknown>,
   requestId = "req-1",
 ): Buffer {
-  // The relay contract (letta-cloud #18881): super_run_id and
-  // mcp_originator_token ride the TOP-LEVEL input frame, never inside the
-  // user-message payload — the payload is persisted and bearer material must
-  // stay off durable records. Other fields (e.g. client_message_id) belong
-  // to the payload.
   const {
     super_run_id,
     mcp_originator_token,
@@ -154,7 +153,7 @@ function inputFrame(
 
 afterEach(() => {
   clearMcpOriginatorTokens();
-  resetMcpOriginatorAuthority();
+  authority.resetMcpOriginatorAuthority();
   clearExternalTools();
   setActiveRuntime(null);
 });
@@ -175,20 +174,15 @@ describe("MCP originator token ingestion", () => {
       }),
     );
 
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
     await waitFor(() => processed.length === 1);
     expect(processed[0]?.mcpOriginatorSuperRunId).toBe("sr-1");
     expect(processed[0]?.mcpOriginatorTokenPresent).toBe(true);
-    // The IncomingMessage rides the durable input ledger: the token value
-    // must never appear anywhere on it.
     expect(JSON.stringify(processed[0])).not.toContain("mst_one.secret-a");
     expect("mcpOriginatorToken" in (processed[0] ?? {})).toBe(false);
   });
 
   test("payload-carried delivery fields are ignored; only the top-level frame counts", async () => {
-    // The relay contract puts the delivery on the top-level input frame.
-    // Fields smuggled inside the user-message payload (which is persisted)
-    // must be ignored, not honored (letta-cloud #18881 shape).
     const listener = createRuntime();
     const socket = new MockSocket();
     initializeMockConnection(listener, socket);
@@ -214,15 +208,11 @@ describe("MCP originator token ingestion", () => {
 
     await waitFor(() => processed.length === 1);
     expect(processed[0]?.mcpOriginatorSuperRunId).toBeUndefined();
-    expect(getMcpOriginatorToken("sr-smuggle")).toBeUndefined();
+    expect(await getMcpOriginatorToken("sr-smuggle")).toBeUndefined();
     expect(mcpOriginatorTokenCount()).toBe(0);
   });
 
   test("a duplicate re-ack refreshes the live run's re-minted token", async () => {
-    // ACK loss makes the relay redeliver the SAME input bearing a freshly
-    // minted token (the prior token is revoked server-side); the refresh
-    // must update the live entry in place or the turn's next tool call
-    // would present a dead token (evil-shub r4300657683).
     const listener = createRuntime();
     const socket = new MockSocket();
     initializeMockConnection(listener, socket);
@@ -238,7 +228,7 @@ describe("MCP originator token ingestion", () => {
       }),
     );
     await waitFor(() => processed.length === 1);
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
 
     await handleMessage(
       inputFrame(
@@ -250,8 +240,9 @@ describe("MCP originator token ingestion", () => {
         "req-2",
       ),
     );
-    await waitFor(() => getMcpOriginatorToken("sr-1") === "mst_one.secret-b");
-    // The duplicate created no new work.
+    await waitFor(
+      async () => (await getMcpOriginatorToken("sr-1")) === "mst_one.secret-b",
+    );
     expect(processed.length).toBe(1);
   });
 
@@ -271,12 +262,8 @@ describe("MCP originator token ingestion", () => {
       }),
     );
     await waitFor(() => processed.length === 1);
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
 
-    // Process crash: the volatile token entry is lost but the durable ledger
-    // still shows the live accepted owner. The re-delivered (re-minted)
-    // duplicate MAY recreate the entry — otherwise recovered work runs
-    // headerless on the unrestricted MCP path.
     deleteMcpOriginatorToken("sr-1");
     await handleMessage(
       inputFrame(
@@ -288,7 +275,9 @@ describe("MCP originator token ingestion", () => {
         "req-2",
       ),
     );
-    await waitFor(() => getMcpOriginatorToken("sr-1") === "mst_one.secret-b");
+    await waitFor(
+      async () => (await getMcpOriginatorToken("sr-1")) === "mst_one.secret-b",
+    );
     expect(processed.length).toBe(1);
   });
 
@@ -308,12 +297,8 @@ describe("MCP originator token ingestion", () => {
       }),
     );
     await waitFor(() => processed.length === 1);
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
 
-    // The owning turn finishes: the durable disposition is retired and the
-    // finalizer drops the token. A late duplicate re-delivery must not
-    // re-insert an orphaned token — the terminal tombstone is not a live
-    // owner even though the disposition entry itself persists.
     const runtime = getOrCreateScopedRuntime(listener, "agent-1", "conv-1");
     const identity = ordinaryInputIdentity("m-1");
     completeInputReplay(runtime, identity ? [identity] : []);
@@ -328,9 +313,8 @@ describe("MCP originator token ingestion", () => {
         "req-2",
       ),
     );
-    // Give the duplicate path a chance to (wrongly) record.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(getMcpOriginatorToken("sr-1")).toBeUndefined();
+    expect(await getMcpOriginatorToken("sr-1")).toBeUndefined();
     expect(mcpOriginatorTokenCount()).toBe(0);
     expect(processed.length).toBe(1);
   });
@@ -383,9 +367,6 @@ describe("MCP originator token ingestion", () => {
   });
 
   test("a tokenless redelivery clears the run's previously held token", async () => {
-    // The relay re-mints per delivery and revokes the prior token, so a
-    // tokenless frame for the same run is authoritative about the run now
-    // having no listener-side authority (evil-shub r4300499673).
     const listener = createRuntime();
     const socket = new MockSocket();
     initializeMockConnection(listener, socket);
@@ -401,14 +382,14 @@ describe("MCP originator token ingestion", () => {
       }),
     );
     await waitFor(() => processed.length === 1);
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
 
     await handleMessage(
       inputFrame({ client_message_id: "m-2", super_run_id: "sr-1" }, "req-2"),
     );
     await waitFor(() => processed.length === 2);
     expect(processed[1]?.mcpOriginatorSuperRunId).toBe("sr-1");
-    expect(getMcpOriginatorToken("sr-1")).toBeUndefined();
+    expect(await getMcpOriginatorToken("sr-1")).toBeUndefined();
   });
 });
 
@@ -438,7 +419,7 @@ describe("MCP originator batch resolution", () => {
     );
   }
 
-  test("an originator-unanimous batch keeps its super run id", () => {
+  test("an originator-unanimous batch keeps its super run id", async () => {
     const runtime = getOrCreateScopedRuntime(
       createRuntime(),
       "agent-1",
@@ -458,7 +439,7 @@ describe("MCP originator batch resolution", () => {
     ["sr-1", false, "sr-1", true],
     ["sr-1", true, "sr-1", false],
   ] as const) {
-    test(`merges FIFO ${firstId}/${firstPresent} then ${secondId}/${secondPresent} unattributed`, () => {
+    test(`merges FIFO ${firstId}/${firstPresent} then ${secondId}/${secondPresent} unattributed`, async () => {
       const runtime = getOrCreateScopedRuntime(
         createRuntime(),
         "agent-1",
@@ -469,13 +450,11 @@ describe("MCP originator batch resolution", () => {
       enqueueMessage(runtime, "first", firstId, firstPresent);
       enqueueMessage(runtime, "second", secondId, secondPresent);
       const consumed = consumeQueuedTurn(runtime);
-      // Steering drains both; the mixed batch carries no originator and
-      // retires each constituent's held token.
       expect(consumed?.queuedTurn.mcpOriginatorSuperRunId).toBeUndefined();
       expect(consumed?.queuedTurn.messages).toHaveLength(2);
       expect(runtime.queueRuntime.length).toBe(0);
-      expect(getMcpOriginatorToken("sr-1")).toBeUndefined();
-      expect(getMcpOriginatorToken("sr-2")).toBe(
+      expect(await getMcpOriginatorToken("sr-1")).toBeUndefined();
+      expect(await getMcpOriginatorToken("sr-2")).toBe(
         secondId === "sr-2" ? undefined : "mst_two.secret-b",
       );
     });
@@ -487,7 +466,7 @@ describe("MCP originator batch resolution", () => {
     "mod_continue",
   ] as const) {
     for (const processFirst of [true, false]) {
-      test(`${kind} merges with attributed work unattributed, processFirst=${processFirst}`, () => {
+      test(`${kind} merges with attributed work unattributed, processFirst=${processFirst}`, async () => {
         const runtime = getOrCreateScopedRuntime(
           createRuntime(),
           "agent-1",
@@ -508,7 +487,6 @@ describe("MCP originator batch resolution", () => {
         if (!processFirst) enqueueProcess();
         const consumed = consumeQueuedTurn(runtime);
         expect(consumed?.queuedTurn.messages).toHaveLength(2);
-        // Process-owned work never rides the client message's token.
         expect(consumed?.queuedTurn.mcpOriginatorSuperRunId).toBeUndefined();
         expect(consumed?.queuedTurn.processOwnedTurn).toBeUndefined();
         expect(runtime.queueRuntime.length).toBe(0);
@@ -516,7 +494,7 @@ describe("MCP originator batch resolution", () => {
     }
   }
 
-  test("missing stored payload is unattributed, even with the same actor", () => {
+  test("missing stored payload is unattributed, even with the same actor", async () => {
     const runtime = getOrCreateScopedRuntime(
       createRuntime(),
       "agent-1",
@@ -533,7 +511,7 @@ describe("MCP originator batch resolution", () => {
     expect(runtime.queueRuntime.length).toBe(0);
   });
 
-  test("drains every READY item while preserving a paused item", () => {
+  test("drains every READY item while preserving a paused item", async () => {
     const runtime = getOrCreateScopedRuntime(
       createRuntime(),
       "agent-1",
@@ -552,7 +530,7 @@ describe("MCP originator batch resolution", () => {
     expect(consumeQueuedTurn(runtime)?.queuedTurn.messages).toHaveLength(1);
   });
 
-  test("an id-unanimous batch with uniform token presence stays attributed", () => {
+  test("an id-unanimous batch with uniform token presence stays attributed", async () => {
     const runtime = getOrCreateScopedRuntime(
       createRuntime(),
       "agent-1",
@@ -566,7 +544,7 @@ describe("MCP originator batch resolution", () => {
     expect(consumed?.queuedTurn.messages).toHaveLength(2);
   });
 
-  test("an originator-unanimous batch keeps its run's held token", () => {
+  test("an originator-unanimous batch keeps its run's held token", async () => {
     const runtime = getOrCreateScopedRuntime(
       createRuntime(),
       "agent-1",
@@ -578,7 +556,7 @@ describe("MCP originator batch resolution", () => {
 
     const consumed = consumeQueuedTurn(runtime);
     expect(consumed?.queuedTurn.mcpOriginatorSuperRunId).toBe("sr-1");
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
   });
 });
 
@@ -614,10 +592,63 @@ describe("MCP originator token lifecycle", () => {
       conversationId: "conv-1",
       mcpOriginatorSuperRunId,
     });
-    return { finalizer, lease, runtime };
+    return { finalizer, incoming, lease, runtime };
   }
 
-  test("a terminal turn drops its run's held token", () => {
+  test("steering and terminal completion report rejected originator retirements", async () => {
+    const { finalizer, incoming, runtime } = buildFinalizer("sr-1");
+    const failure = new Error("Authority unavailable");
+    const headerless = spyOn(
+      authority,
+      "markMcpOriginatorHeaderless",
+    ).mockRejectedValue(failure);
+    const terminal = spyOn(
+      authority,
+      "markMcpOriginatorTerminal",
+    ).mockRejectedValue(failure);
+    const report = spyOn(
+      errorReporting,
+      "trackBoundaryError",
+    ).mockImplementation(() => {});
+    try {
+      enqueueInboundUserMessage(runtime, {
+        ...incoming,
+        mcpOriginatorTokenPresent: true,
+      });
+      enqueueInboundUserMessage(runtime, {
+        ...incoming,
+        mcpOriginatorSuperRunId: undefined,
+      });
+      const merged = consumeQueuedTurn(runtime)?.queuedTurn;
+      if (!merged) throw new Error("Expected a merged turn");
+      expect(merged.messages).toHaveLength(2);
+      expect(merged.mcpOriginatorSuperRunId).toBeUndefined();
+      applyTurnOriginSwap(incoming, merged, null);
+      expect(
+        finalizer.finishTurn({
+          stopReason: "end_turn",
+          conversationId: "conv-1",
+        }).finished,
+      ).toBe(true);
+      await setImmediate();
+      expect(
+        report.mock.calls
+          .filter(([event]) => event.error === failure)
+          .map(([event]) => event.context)
+          .sort(),
+      ).toEqual([
+        "listener_retire_mcp_originator_on_mixed_merge",
+        "listener_retire_mcp_originator_on_terminal",
+        "listener_retire_mcp_originators_on_origin_swap",
+      ]);
+    } finally {
+      headerless.mockRestore();
+      terminal.mockRestore();
+      report.mockRestore();
+    }
+  });
+
+  test("a terminal turn drops its run's held token", async () => {
     setMcpOriginatorToken("sr-1", "mst_one.secret-a");
     setMcpOriginatorToken("sr-2", "mst_two.secret-b");
     const { finalizer } = buildFinalizer("sr-1");
@@ -628,15 +659,13 @@ describe("MCP originator token lifecycle", () => {
     });
 
     expect(transition.finished).toBe(true);
-    expect(getMcpOriginatorToken("sr-1")).toBeUndefined();
-    // Other runs' tokens are untouched.
-    expect(getMcpOriginatorToken("sr-2")).toBe("mst_two.secret-b");
+    expect(await getMcpOriginatorToken("sr-1")).toBeUndefined();
+    expect(await getMcpOriginatorToken("sr-2")).toBe("mst_two.secret-b");
   });
 
-  test("a rejected terminal commit keeps the held token", () => {
+  test("a rejected terminal commit keeps the held token", async () => {
     setMcpOriginatorToken("sr-1", "mst_one.secret-a");
     const { finalizer } = buildFinalizer("sr-1");
-    // A fenced-out (stale owner) commit must not retire the run's token.
     const transition = finalizer.finishTurn({
       stopReason: "end_turn",
       conversationId: "conv-1",
@@ -644,6 +673,6 @@ describe("MCP originator token lifecycle", () => {
     });
 
     expect(transition.finished).toBe(false);
-    expect(getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
+    expect(await getMcpOriginatorToken("sr-1")).toBe("mst_one.secret-a");
   });
 });

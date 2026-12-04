@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { isAppServerInfoResponseMessage } from "@/types/app-server-info";
+import type { SubagentLaunchResult } from "@/types/subagent-protocol";
 import { buildAppServerInfoResponse } from "./commands/app-server-info";
+import { handleLaunchSubagentCommand } from "./commands/subagents";
 import { parseServerMessage } from "./protocol-inbound";
 import {
   isLaunchSubagentCommand,
@@ -8,6 +10,7 @@ import {
   isSubagentStopCommand,
   toSubagentLaunchArgs,
 } from "./subagent-protocol-inbound";
+import type { ConversationRuntime } from "./types";
 
 const command = {
   type: "launch_subagent" as const,
@@ -58,6 +61,7 @@ describe("launch_subagent protocol", () => {
     { args: [] },
     { args: { ...command.args, prompt: "" } },
     { args: { ...command.args, computer: 3 } },
+    { args: { ...command.args, reasoning_effort: 3 } },
     { args: { ...command.args, max_turns: 1.5 } },
     { args: { ...command.args, max_turns: -1 } },
     { args: { ...command.args, parentScope: { agentId: "someone-else" } } },
@@ -75,7 +79,7 @@ describe("launch_subagent protocol", () => {
     expect(isLaunchSubagentCommand({ ...command, ...fields })).toBe(false);
   });
   test.each([
-    { harness: "codex", fork_context: true },
+    { harness: "codex", fork_context: true, reasoning_effort: "xhigh" },
     { harness: "letta", subagent_type: "recall" },
     { subagent_type: "custom", fork_context: false },
   ])("accepts the current selection fields %j", (selection) => {
@@ -85,7 +89,6 @@ describe("launch_subagent protocol", () => {
     ).toBe(true);
   });
   test.each([
-    // An older client: only subagent_type, with its original meaning.
     [{ subagent_type: "custom" }, { subagent_type: "custom" }],
     [{ subagent_type: "recall" }, { subagent_type: "recall" }],
     [{ subagent_type: " my-reviewer " }, { subagent_type: "my-reviewer" }],
@@ -101,7 +104,6 @@ describe("launch_subagent protocol", () => {
     ],
     [{ subagent_type: "general-purpose" }, { fork_context: false }],
     [{ subagent_type: "fork" }, { fork_context: true }],
-    // A current client: harness or fork_context present, passed through.
     [
       { harness: "codex", fork_context: false },
       { harness: "codex", fork_context: false },
@@ -163,6 +165,9 @@ describe("subagent control protocol", () => {
         type: "subagent_message",
         message: "Continue",
         tool_call_id: "call-2",
+        persist_status: true,
+        worker_session_id: base.agent_id,
+        notify_parent_on_completion: false,
       }),
     ).toBe(true);
     expect(isSubagentStopCommand({ ...base, type: "subagent_stop" })).toBe(
@@ -176,6 +181,10 @@ describe("subagent control protocol", () => {
     { runtime: { agent_id: "", conversation_id: "conv-parent" } },
     { message: "" },
     { tool_call_id: 42 },
+    { persist_status: "true" },
+    { worker_session_id: 42 },
+    { worker_session_id: " " },
+    { notify_parent_on_completion: "false" },
   ])("rejects invalid message commands %#", (override) => {
     expect(
       isSubagentMessageCommand({
@@ -187,3 +196,88 @@ describe("subagent control protocol", () => {
     ).toBe(false);
   });
 });
+
+test("launch duplicates share the pending and settled result", async () => {
+  const parent = {
+    agentId: command.runtime.agent_id,
+    conversationId: command.runtime.conversation_id,
+    listener: {
+      bootWorkingDirectory: process.cwd(),
+      workingDirectoryByConversation: new Map(),
+    },
+  } as ConversationRuntime;
+  const pending = Promise.withResolvers<SubagentLaunchResult>();
+  const launch = mock(() => pending.promise);
+
+  const first = handleLaunchSubagentCommand(command, parent, undefined, launch);
+  const duplicate = handleLaunchSubagentCommand(
+    command,
+    parent,
+    undefined,
+    launch,
+  );
+  pending.resolve({
+    success: true,
+    task_id: "worker-task",
+    output_file: "/tmp/worker-output",
+    agent_id: null,
+    conversation_id: null,
+  });
+
+  const response = await first;
+  expect(response.success).toBe(true);
+  expect(await duplicate).toEqual(response);
+  expect(
+    await handleLaunchSubagentCommand(command, parent, undefined, launch),
+  ).toEqual(response);
+  expect(launch).toHaveBeenCalledTimes(1);
+});
+
+test.each(["before launch", "during launch"])(
+  "can retry the same request ID after a connection aborts %s",
+  async (when) => {
+    const cancellation = new AbortController();
+    const connections = new Map([
+      ["first", { cancellation, options: {} }],
+      ["retry", { cancellation: new AbortController(), options: {} }],
+    ]);
+    const parent = {
+      agentId: command.runtime.agent_id,
+      conversationId: command.runtime.conversation_id,
+      listener: {
+        connections,
+        bootWorkingDirectory: process.cwd(),
+        workingDirectoryByConversation: new Map(),
+      },
+    } as unknown as ConversationRuntime;
+    const input = { ...command, request_id: `aborted-launch-${when}` };
+    const launch = mock(
+      async (): Promise<SubagentLaunchResult> => ({
+        success: true,
+        task_id: "worker-task",
+        output_file: "/tmp/worker-output",
+        agent_id: null,
+        conversation_id: null,
+      }),
+    );
+    const reason = new Error("Connection closed");
+    const inFlight = when === "during launch";
+    const pending = Promise.withResolvers<SubagentLaunchResult>();
+    if (inFlight) launch.mockReturnValueOnce(pending.promise);
+    else cancellation.abort(reason);
+
+    const first = handleLaunchSubagentCommand(input, parent, "first", launch);
+    const retry = handleLaunchSubagentCommand(input, parent, "retry", launch);
+    if (inFlight) {
+      cancellation.abort(reason);
+      expect(launch).toHaveBeenCalledTimes(1);
+      pending.reject(reason);
+    }
+    expect(await first).toMatchObject({
+      success: false,
+      error: reason.message,
+    });
+    expect(await retry).toMatchObject({ success: true });
+    expect(launch).toHaveBeenCalledTimes(inFlight ? 2 : 1);
+  },
+);

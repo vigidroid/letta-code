@@ -1,16 +1,8 @@
-/**
- * Lazy memfs sync for listen mode.
- *
- * When the listener receives the first message for an agent, this module
- * checks whether the agent has the `git-memory-enabled` tag and, if so,
- * clones or pulls the memory repo so the Memory tool and $MEMORY_DIR work
- * correctly — mirroring what the local headless path does during bootstrap.
- */
-
-import { execFileSync } from "node:child_process";
-import { lstat, realpath, rm } from "node:fs/promises";
+import { lstat, realpath, rm, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { claimMemoryOperation } from "@/agent/memory-operation";
 import { isLocalBackendEnvEnabled } from "@/backend/local/paths";
+import { execBounded } from "@/utils/bounded-process";
 import { debugLog, debugWarn } from "@/utils/debug";
 import {
   isMemoryAccessRefusal,
@@ -20,7 +12,6 @@ import {
 import { resolveGlobalConfigDir } from "@/utils/settings-path";
 import type { ListenerRuntime } from "./types";
 
-/** Remove only a verified agent checkout after an explicit HTTP 403. */
 async function removeRefusedCheckout(
   agentId: string,
   error: unknown,
@@ -47,46 +38,55 @@ async function removeRefusedCheckout(
       return;
     const expected = join(configDir, "agents", agentId, "memory");
     const checkout = resolve(getScopedMemoryFilesystemRoot(agentId));
-    // Reject redirected parents and symlinks, including another agent's checkout.
-    if (
-      (await realpath(checkout)) !== expected ||
-      !(await lstat(checkout)).isDirectory()
-    )
-      return;
-    const cwdRelative = relative(expected, await realpath(process.cwd()));
-    if (
-      !cwdRelative ||
-      (!cwdRelative.startsWith(`..${sep}`) &&
-        cwdRelative !== ".." &&
-        !isAbsolute(cwdRelative))
-    )
-      return;
-    if (!(await lstat(join(checkout, ".git"))).isDirectory()) return;
-    const origin = execFileSync(
+    const identity = async () => {
+      if (
+        isLocalBackendEnvEnabled() ||
+        resolve(getScopedMemoryFilesystemRoot(agentId)) !== checkout ||
+        (await realpath(checkout)) !== expected
+      )
+        return null;
+      const cwdRelative = relative(expected, await realpath(process.cwd()));
+      if (
+        !cwdRelative ||
+        (!cwdRelative.startsWith(`..${sep}`) &&
+          cwdRelative !== ".." &&
+          !isAbsolute(cwdRelative))
+      )
+        return null;
+      const dir = await lstat(checkout, { bigint: true });
+      const git = await lstat(join(checkout, ".git"), { bigint: true });
+      if (!dir.isDirectory() || !git.isDirectory()) return null;
+      const config = await stat(join(checkout, ".git", "config"), {
+        bigint: true,
+      });
+      return `${dir.dev}:${dir.ino}:${git.dev}:${git.ino}:${config.dev}:${config.ino}:${config.ctimeNs}`;
+    };
+    const before = await identity();
+    if (!before) return;
+    const { stdout } = await execBounded(
       "git",
-      ["-C", checkout, "remote", "get-url", "origin"],
-      {
-        encoding: "utf8",
-        timeout: 5000,
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    ).trim();
-    if (!isMemfsRemoteUrlForAgent(origin, agentId)) return;
-    await rm(checkout, { recursive: true, force: true });
-  } catch {
-    // Missing or unverifiable checkouts are left alone; access is still disabled.
-  }
+      ["--git-dir", join(checkout, ".git"), "remote", "get-url", "origin"],
+      { cwd: checkout, timeoutMs: 5_000 },
+    );
+    if (
+      !isMemfsRemoteUrlForAgent(stdout.trim(), agentId) ||
+      (await identity()) !== before
+    )
+      return;
+    const release = await claimMemoryOperation(checkout);
+    if (!release) return;
+    try {
+      if ((await identity()) !== before) return;
+      await rm(checkout, { recursive: true, force: true });
+    } finally {
+      await release();
+    }
+  } catch {}
 }
 
-/**
- * Core sync logic — fetches agent, checks tag, clones/pulls repo.
- */
 async function syncMemfsForAgent(agentId: string): Promise<void> {
   const { settingsManager } = await import("@/settings-manager");
   if (settingsManager.isMemfsExplicitlyDisabled(agentId)) {
-    // Worker-style agent deliberately created without a memfs (e.g. dream
-    // reflectors) — its memory scope arrives per session via MEMORY_DIR.
-    // Not a broken agent; do not "repair" it.
     debugLog(
       "memfs-sync",
       `Agent ${agentId} is explicitly memfs-disabled, skipping sync`,
@@ -94,10 +94,6 @@ async function syncMemfsForAgent(agentId: string): Promise<void> {
     return;
   }
   const { getBackend } = await import("@/backend");
-  // `include: ["agent.tags"]` is required — without it the API can return
-  // empty tags for a correctly tagged agent, which previously made the
-  // listener skip the memfs clone and run the agent as a blank slate
-  // (the Prod × DeepSeek incident).
   const agent = await getBackend().retrieveAgent(agentId, {
     include: ["agent.tags"],
   });
@@ -111,14 +107,9 @@ async function syncMemfsForAgent(agentId: string): Promise<void> {
 
   if (!agent.tags?.includes(GIT_MEMORY_ENABLED_TAG)) {
     if (isStatelessSubagentTags(agent.tags)) {
-      // Subagents are stateless by design, not a broken creation path.
       debugLog("memfs-sync", `Agent ${agentId} is a subagent, skipping repair`);
       return;
     }
-    // An agent without the memfs tag on Letta Cloud is a bug, not a
-    // configuration: some creation path skipped memfs setup. Repair it here
-    // (tag + prompt + repo clone + legacy tool detach) instead of silently
-    // running the agent without memory. Matches headless auto-enable behavior.
     if (!(await isLettaCloud())) {
       debugLog(
         "memfs-sync",
@@ -151,19 +142,6 @@ async function syncMemfsForAgent(agentId: string): Promise<void> {
   debugLog("memfs-sync", `Memfs sync complete for agent ${agentId}`);
 }
 
-/**
- * Ensure the memfs git repo is cloned/pulled for the given agent.
- *
- * No-ops if:
- * - The agent was already synced this session
- * - The agent doesn't have the `git-memory-enabled` tag
- *
- * Concurrent callers for the same agent coalesce onto a single in-flight
- * promise so turn ordering stays deterministic.
- *
- * Non-fatal: logs a warning and returns false on failure so source consumers
- * do not read a stale checkout.
- */
 export async function ensureMemfsSyncedForAgent(
   listener: ListenerRuntime,
   agentId: string,
@@ -177,7 +155,6 @@ export async function ensureMemfsSyncedForAgent(
   const promise = syncMemfsForAgent(agentId).then(
     () => true,
     async (err) => {
-      // Non-fatal — agent can still process messages, just without local memory.
       debugWarn(
         "memfs-sync",
         `Failed to sync memfs for agent ${agentId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -186,7 +163,6 @@ export async function ensureMemfsSyncedForAgent(
         await removeRefusedCheckout(agentId, err);
         markMemoryUnavailable(agentId);
       } else {
-        // Transient failures may succeed on the next turn.
         listener.memfsSyncedAgents.delete(agentId);
       }
       return false;

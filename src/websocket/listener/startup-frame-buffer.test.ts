@@ -19,8 +19,8 @@ import {
   claimRequestlessStartupFrameHandoff,
   handoffRequestlessStartupFrames,
   poisonCurrentStartupIngressOwner,
-  reserveStartupIngressOwner,
 } from "./startup-ingress";
+import { reserveStartupIngressOwner } from "./startup-lineage";
 import type { IncomingMessage, StartListenerOptions } from "./types";
 
 afterEach(() => setActiveRuntime(null));
@@ -43,10 +43,11 @@ describe("startup frame buffering", () => {
     await Promise.resolve();
     buffer.accept(Buffer.from("third"), handle);
     expect(handled).toEqual(["first"]);
-    expect(buffer.phase).toBe("draining");
+    expect(buffer.phase).toBe("live");
 
     releaseFirst();
     await expect(activation).resolves.toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(handled).toEqual(["first", "second", "third"]);
     expect(buffer.phase).toBe("live");
   });
@@ -167,8 +168,6 @@ describe("startup frame buffering", () => {
     staleBuffer.abort();
     closeListenerConnection(runtime, staleConnection.id);
 
-    // App Server may have unrelated B/C connections starting concurrently. They
-    // cannot claim A's requestless input or its output/approval ownership.
     for (const connectionId of ["connection-b", "connection-c"]) {
       const unrelated = openListenerConnection({
         runtime,
@@ -231,6 +230,7 @@ describe("startup frame buffering", () => {
           ),
       )(),
     ).resolves.toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
     await dispatchedRuntime.messageQueue;
 
     expect(executeTurn).not.toHaveBeenCalled();
@@ -289,8 +289,6 @@ describe("startup frame buffering", () => {
       },
     });
 
-    // The control socket is already buffering while the stream channel is
-    // being prepared, so no ListenerConnectionState exists yet.
     const owner = reserveStartupIngressOwner(runtime, options);
     const buffer = new StartupFrameBuffer();
     for (const frame of [legacyFrame, requestlessV2Frame, ackCapableFrame]) {
@@ -299,9 +297,6 @@ describe("startup frame buffering", () => {
       });
     }
 
-    // The attempt dies in that window. Both the open-handler catch and the
-    // socket close handler abort the same ingress; the frames must be parked
-    // once, not twice and not never.
     expect(handoffRequestlessStartupFrames(runtime, owner, buffer)).toBe(true);
     buffer.abort();
     expect(handoffRequestlessStartupFrames(runtime, owner, buffer)).toBe(false);
@@ -328,7 +323,6 @@ describe("startup frame buffering", () => {
       legacyFrame.toString(),
       requestlessV2Frame.toString(),
     ]);
-    // Claiming is non-destructive until the successor accepts the payload.
     expect(runtime.pendingStartupFramesByLineage.has(owner.lineageId)).toBe(
       true,
     );
@@ -371,8 +365,6 @@ describe("startup frame buffering", () => {
         runtime.pendingStartupFramesByLineage.get(owner.lineageId),
       ).toEqual({ kind: "overflow", capacity: expectedCapacity });
 
-      // The close path runs after overflow cleared local data. It must not
-      // replace durable poison with an apparently healthy empty handoff.
       expect(handoffRequestlessStartupFrames(runtime, owner, buffer)).toBe(
         false,
       );
@@ -427,4 +419,85 @@ describe("startup frame buffering", () => {
     expect(report).toHaveBeenCalledTimes(1);
     expect(buffer.drain()).toEqual([]);
   });
+});
+
+test("blocked scoped recovery bounds live admission, lets neighbors execute and hands off only undispatched requestless input", async () => {
+  const buffer = new StartupFrameBuffer();
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const frame = (conversation_id: string, text: string, request_id?: string) =>
+    Buffer.from(
+      JSON.stringify({
+        type: "input",
+        request_id,
+        runtime: { agent_id: "agent", conversation_id },
+        payload: {
+          kind: "create_message",
+          messages: [{ role: "user", content: text }],
+        },
+      }),
+    );
+  const handled: WebSocket.RawData[] = [],
+    rejected: WebSocket.RawData[] = [];
+  const handle = async (data: WebSocket.RawData) => {
+    handled.push(data);
+  };
+  const first = frame("A", "one");
+  const b = frame("B", "healthy", "b");
+  buffer.accept(first, handle);
+  buffer.accept(b, handle);
+  let current = true;
+  await buffer.drainToLive(
+    handle,
+    () => current,
+    (scope) => (scope?.conversation_id === "A" ? () => held : undefined),
+    (data) => rejected.push(data),
+  );
+  const next = frame("A", "two");
+  buffer.accept(next, handle);
+  for (let i = 0; i < MAX_PENDING_STARTUP_FRAMES; i++)
+    buffer.accept(frame("A", "message", String(i)), handle);
+  const live = frame("B", "live", "b2");
+  buffer.accept(live, handle);
+  expect(handled).toEqual([b, live]);
+  expect(rejected.length).toBeGreaterThan(0);
+  expect(buffer.frameCount).toBeLessThan(MAX_PENDING_STARTUP_FRAMES);
+  expect(buffer.takeRequestlessInputFrames()).toEqual([first, next]);
+  current = false;
+  buffer.abort();
+  release();
+  await held;
+  expect(handled).toEqual([b, live]);
+  expect(buffer.frameCount).toBe(0);
+});
+
+test("a rejected recovery barrier releases the lane and rejects its waiting requests", async () => {
+  const buffer = new StartupFrameBuffer();
+  const frame = Buffer.from(
+    JSON.stringify({
+      type: "sync",
+      request_id: "sync",
+      runtime: { agent_id: "agent", conversation_id: "conv" },
+    }),
+  );
+  const rejected = mock(() => {});
+  const handled = mock(async () => {});
+  let first = true;
+  buffer.accept(frame, handled);
+  await buffer.drainToLive(
+    handled,
+    () => true,
+    () => {
+      if (!first) return undefined;
+      first = false;
+      return () => Promise.reject(new Error("failed recovery"));
+    },
+    rejected,
+  );
+  expect(rejected).toHaveBeenCalledTimes(1);
+  buffer.accept(frame, handled);
+  expect(handled).toHaveBeenCalledTimes(1);
+  expect(buffer.frameCount).toBe(0);
 });

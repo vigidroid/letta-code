@@ -10,6 +10,7 @@ import { drainStreamWithResume } from "@/cli/helpers/stream";
 import { prepareToolExecutionContextForScope } from "@/tools/toolset";
 import type { StreamDelta } from "@/types/protocol_v2";
 import { debugWarn } from "@/utils/debug";
+import { runJournalExecutor } from "@/websocket/listener/state/journal-executors";
 import { normalizeCloudRetryWireMessage } from "./cloud-retry-message";
 import {
   findListenerConnectionByTransport,
@@ -19,7 +20,10 @@ import {
 import { LISTENER_STREAM_RESUME_POLICY } from "./constants";
 import { promotePreparedInputTerminals } from "./conversation-runtime";
 import { getConversationWorkingDirectory } from "./cwd";
-import { captureNotificationWait } from "./external-tools";
+import {
+  captureNotificationWait,
+  resolveRuntimeToolContextOptions,
+} from "./external-tools";
 import { createInterruptedTurnStore } from "./interrupted-turn-record";
 import {
   createToolExecutionOutputEmitter,
@@ -218,8 +222,14 @@ type RecoveredContinuationOptions = {
   dependencies?: RecoveredContinuationDependencies;
   onLeaseAcquired?: () => Promise<void>;
 };
-/** Resume recovered approvals immediately instead of parking them for input. */
-export async function startRecoveredApprovalContinuation(
+export function startRecoveredApprovalContinuation(
+  ...args: Parameters<typeof runRecoveredApprovalContinuation>
+): Promise<boolean> {
+  return runJournalExecutor(args[0].listener, () =>
+    runRecoveredApprovalContinuation(...args),
+  );
+}
+async function runRecoveredApprovalContinuation(
   runtime: ConversationRuntime,
   socket: ListenerTransport,
   processTurn: RecoveredContinuationProcessTurn,
@@ -501,6 +511,7 @@ async function executeRecoveredApprovalContinuation(params: {
     return awaitOrderedOutboundDeliveries({
       deliveries,
       getOwnerId: getDeliveryOwnerId,
+      getGeneration: (id) => runtime.listener.connections.get(id),
       shouldInterrupt: shouldInterruptDelivery,
       ...(originConnectionCanResume === false
         ? { ownerWaitTimeoutMs: OUTBOUND_QUEUE_LIMITS.MAX_BACKPRESSURE_MS }
@@ -517,7 +528,6 @@ async function executeRecoveredApprovalContinuation(params: {
   let recoveredContinuationOtid: string | null = null;
   let claimSettled = false;
   try {
-    // Claim authority can disappear at this async extension boundary.
     if (!hasRecoveryOwnership()) return;
     const approvedDecisions = decisions.filter(
       (decision): decision is Extract<ApprovalDecision, { type: "approve" }> =>
@@ -567,6 +577,11 @@ async function executeRecoveredApprovalContinuation(params: {
         return;
       }
       const preparedToolContext = await prepareToolExecutionContext({
+        ...resolveRuntimeToolContextOptions(
+          runtime.listener,
+          scope,
+          selectedDeliveryOwnerId ?? opts?.connectionId,
+        ),
         connectionId: resolveTurnExecutionConnectionId(
           runtime.listener,
           scope,
@@ -590,6 +605,10 @@ async function executeRecoveredApprovalContinuation(params: {
         ),
         modEvents: createListenerModEvents(modAdapters),
       });
+      runtime.turnLifecycle.ownToolExecutionContext(
+        recoveryLease,
+        preparedToolContext.preparedToolContext.contextId,
+      );
       if (!hasRecoveryOwnership()) {
         return;
       }
@@ -761,8 +780,6 @@ async function executeRecoveredApprovalContinuation(params: {
           conversationId: recovered.conversationId,
           turnId,
         });
-        // Delivery interruption is not a process restart. Retained evidence needs
-        // an explicit same-daemon wake once a replacement transport can consume it.
         runtime.listener.scheduleRecordedRecovery?.();
       }
       return;
@@ -839,7 +856,6 @@ async function executeRecoveredApprovalContinuation(params: {
         recoveryLineageId,
       )?.record;
       if (!completed) {
-        // Observer-only recovery has no local execution evidence to retire.
         claimSettled = await recoveryClaim.complete();
         if (!claimSettled) return;
       } else {
@@ -865,9 +881,6 @@ async function executeRecoveredApprovalContinuation(params: {
         }
         claimSettled = await recoveryClaim.complete();
         if (!claimSettled) return;
-        // Completion is the remote exactly-once boundary. An independent writer
-        // may have advanced the record while complete() was awaiting its ACK; in
-        // that case clear only this lineage's marker and preserve successor work.
         const retirement = pendingCompletionRevision
           ? retireAcknowledgedRecoveryClaim(recoveryAuthorityStore, {
               agentId: completed.agentId,
@@ -887,8 +900,6 @@ async function executeRecoveredApprovalContinuation(params: {
     if (runtime.recoveredApprovalState === recovered) {
       clearRecoveredApprovalState(runtime);
     }
-    // Recovery cannot prove the original MCP scope. Queued work starts fresh
-    // only after the recovery lease and its approval gate have been released.
     scheduleQueuePump(
       runtime,
       socket,

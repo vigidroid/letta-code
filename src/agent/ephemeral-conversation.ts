@@ -47,12 +47,10 @@ export async function buildEphemeralConversationCreateBody(
     system: request.system ?? system,
     ...(modelSettings ? { model_settings: modelSettings } : {}),
     ...(contextWindow ? { context_window_limit: contextWindow } : {}),
-    // A subagent's conversation links to the parent that launched it.
     ...resolveEphemeralSubagentLink(env),
   };
 }
 
-/** Local compatibility state only; the conversation still has no agent. */
 export function projectConversationState(conversation: {
   id: string;
   model?: string | null;
@@ -82,12 +80,13 @@ export function projectConversationState(conversation: {
 
 export async function createEphemeralConversation(
   options: CreateEphemeralConversationOptions,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<{
   agent: AgentState;
   conversationId: string;
   parentAgentId: string | null;
 }> {
-  const body = await buildEphemeralConversationCreateBody(options);
+  const body = await buildEphemeralConversationCreateBody(options, env);
   const conversation = await createEphemeralConversationRequest(body);
   return {
     agent: projectConversationState({ ...body, id: conversation.id }),
@@ -96,7 +95,6 @@ export async function createEphemeralConversation(
   };
 }
 
-/** Load compatibility state without replacing a conversation's history owner. */
 export async function retrieveResumeState(
   agentId: string | null,
   conversationId: string,

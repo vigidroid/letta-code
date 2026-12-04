@@ -15,6 +15,7 @@ export interface ProviderResponse {
 }
 
 export interface ProviderListOptions {
+  actingUserId?: string | null;
   name?: string;
   providerType?: string;
 }
@@ -34,6 +35,7 @@ async function listProviderPages(
       "/v1/providers",
       undefined,
       {
+        actingUserId: options.actingUserId,
         query: {
           after,
           limit: PROVIDER_PAGE_LIMIT,
@@ -189,11 +191,6 @@ export async function removeProviderByName(
   }
 }
 
-/**
- * Refresh connected BYOK providers before listing models. The cloud API treats
- * refresh as best-effort, so this helper logs per-provider failures but keeps
- * the caller's model refresh path moving.
- */
 export async function refreshByokProviders(): Promise<void> {
   try {
     const providers = await listProviders();

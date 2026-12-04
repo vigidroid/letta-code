@@ -11,17 +11,28 @@ import {
   getExactSuperRun,
   listEnqueuedRunMessages,
 } from "@/backend/api/conversation-enqueue";
+import type { resumeSubagentWriter } from "@/backend/api/subagents";
 import { buildAgentReference } from "@/cli/helpers/app-urls";
 import {
+  RemoteExecutionStopped,
   readConversationRuntimeStatus,
-  waitForAcceptedSuperRun,
+  type SuperRunWaitDeps,
 } from "@/headless-super-run-wait";
 import { getErrorMessage } from "@/utils/error";
-import { createRemoteIdleNotifier } from "./remote-turn-wait";
+import { addToMessageQueue } from "@/utils/message-queue-bridge";
+import {
+  resolveNotificationScope,
+  taskNotificationMessage,
+} from "@/utils/task-notifications";
+import {
+  SubagentLifecycle,
+  type SubagentLifecycleOptions,
+  type SubagentRowStatus,
+} from "./lifecycle";
+import { waitForRemoteTurn } from "./remote-turn-lifecycle";
 
 export interface ChildSubagentIdentity {
   name: string;
-  /** The `type:<subagent_type>` tag written at spawn, when present. */
   type: string;
 }
 
@@ -35,19 +46,12 @@ function readTag(tags: unknown, prefix: string): string | undefined {
   return undefined;
 }
 
-/**
- * Resolves `agentId` as a subagent spawned by `parentAgentId`, or null. Spawned
- * subagents carry a `parent:<id>` tag (see manager.ts); peers messaged over
- * A2A carry no such tag and never enter the parent's subagent state.
- */
 export async function resolveChildSubagent(
   backend: Pick<Backend, "retrieveAgent">,
   agentId: string,
   parentAgentId: string,
 ): Promise<ChildSubagentIdentity | null> {
   try {
-    // Cloud omits tags unless asked; without this a tagged child looks like a
-    // peer and is silently never tracked (same footgun as memfs-sync.ts).
     const agent = await backend.retrieveAgent(agentId, {
       include: ["agent.tags"],
     });
@@ -64,45 +68,72 @@ export async function resolveChildSubagent(
 export interface TrackChildSendInput {
   receipt: EnqueueReceipt;
   child: ChildSubagentIdentity;
+  persistRun?: (change: { status: SubagentRowStatus; report?: string }) => void;
   prompt: string;
   parentScope: { agentId: string; conversationId: string };
   signal?: AbortSignal;
-  /** Test seam; follows the Cloud Super Run feed by default. */
-  waitForRun?: (
-    receipt: EnqueueReceipt,
-    signal: AbortSignal,
-  ) => Promise<unknown>;
+  waitDeps?: SuperRunWaitDeps;
+}
+
+function followupLifecycle(
+  options: SubagentLifecycleOptions,
+  update?: TrackChildSendInput["persistRun"],
+) {
+  return new SubagentLifecycle({
+    ...options,
+    openStatusWriter: (initial) => {
+      update?.({ status: initial });
+      return (status, report) => update?.({ status, report });
+    },
+  });
 }
 
 function waitForChildRun(
   receipt: EnqueueReceipt,
   signal: AbortSignal,
-  onIdle: (text: string, count: number) => void,
-): Promise<unknown> {
-  const backend = getBackend();
-  return waitForAcceptedSuperRun(receipt, signal, {
-    exact: getExactSuperRun,
-    run: (runId, readSignal) =>
-      backend.retrieveRun(runId, { signal: readSignal }),
-    messages: listEnqueuedRunMessages,
-    runtimeStatus: readConversationRuntimeStatus,
-    onIdle,
+  lifecycle: SubagentLifecycle,
+  deps?: SuperRunWaitDeps,
+) {
+  return waitForRemoteTurn(
+    receipt,
+    signal,
+    deps ?? {
+      exact: getExactSuperRun,
+      run: (runId, readSignal) =>
+        getBackend().retrieveRun(runId, { signal: readSignal }),
+      messages: listEnqueuedRunMessages,
+      runtimeStatus: readConversationRuntimeStatus,
+    },
+    lifecycle,
+  );
+}
+
+export function trackPersistedChildSend(
+  receipt: EnqueueReceipt,
+  writer: NonNullable<ReturnType<typeof resumeSubagentWriter>>,
+): void {
+  void writer.found.then(async (found) => {
+    if (!found) return;
+    const lifecycle = followupLifecycle(
+      { taskId: receipt.super_run_id, description: "Child conversation" },
+      writer.update,
+    );
+    try {
+      await waitForChildRun(receipt, new AbortController().signal, lifecycle);
+    } catch (error) {
+      lifecycle.settle({
+        success: false,
+        report: "",
+        error: getErrorMessage(error),
+        stopped: error instanceof RemoteExecutionStopped,
+      });
+    }
   });
 }
 
-/**
- * A `SendAgentMessage` to a child subagent is fire-and-forget for the model,
- * but the child is still doing this parent's work. Register it in the parent's
- * subagent state (feeding the TUI group, the listener snapshot, and Cloud's
- * `active_subagent_count`) and follow the enqueue receipt until that specific
- * Super Run settles. Tracking is bound to the receipt, so a later direct chat
- * with the child never keeps the parent's indicator lit.
- */
 export function trackChildSend(input: TrackChildSendInput): string {
   const { receipt, child, parentScope } = input;
   const subagentId = generateSubagentId();
-  // Keep background TUI grouping, but do not retain the parent runtime for work
-  // executing in the child's own Super Run.
   registerSubagent(
     subagentId,
     child.type,
@@ -123,17 +154,41 @@ export function trackChildSend(input: TrackChildSendInput): string {
     }),
   });
 
-  const onIdle = createRemoteIdleNotifier(subagentId, parentScope);
-  void (
-    input.waitForRun ??
-    ((receipt, signal) => waitForChildRun(receipt, signal, onIdle))
-  )(receipt, input.signal ?? new AbortController().signal).then(
-    () => completeSubagent(subagentId, { success: true }),
-    (error) =>
-      completeSubagent(subagentId, {
+  const scope = resolveNotificationScope(parentScope);
+  const lifecycle = followupLifecycle(
+    {
+      taskId: subagentId,
+      description: child.name,
+      onActive: () => updateSubagent(subagentId, { hasModelOutput: true }),
+      deliver: (notification) =>
+        addToMessageQueue({
+          kind: "task_notification",
+          ...scope,
+          ...taskNotificationMessage(notification),
+        }),
+    },
+    input.persistRun,
+  );
+  lifecycle.onTerminal((outcome) => {
+    completeSubagent(
+      subagentId,
+      { success: outcome.status === "completed", error: outcome.error },
+      undefined,
+      lifecycle.assembledReport(),
+    );
+    lifecycle.deliverTerminal();
+  });
+
+  const signal = input.signal ?? new AbortController().signal;
+  void waitForChildRun(receipt, signal, lifecycle, input.waitDeps).catch(
+    (error) => {
+      lifecycle.settle({
         success: false,
+        report: "",
         error: getErrorMessage(error),
-      }),
+        stopped: signal.aborted || error instanceof RemoteExecutionStopped,
+      });
+    },
   );
 
   return subagentId;

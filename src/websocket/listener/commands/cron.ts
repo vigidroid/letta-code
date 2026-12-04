@@ -3,15 +3,14 @@ import {
   addTask as addCronTask,
   deleteAllTasks as deleteAllCronTasks,
   deleteTask as deleteCronTask,
-  getCronRunLogPath,
   getTask as getCronTask,
   listTasks as listCronTasks,
   pauseTask as pauseCronTask,
-  readCronRunLogEntriesPage,
   resumeTask as resumeCronTask,
   updateTask as updateCronTask,
-} from "@/cron";
-import { isManagedCloudSandbox } from "@/cron/runner";
+} from "@/cron/cron-store";
+import { getCronRunLogPath, readCronRunLogEntriesPage } from "@/cron/run-log";
+import { getLocalCronExecutionError } from "@/cron/runner";
 import { runCronTaskNow } from "@/cron/scheduler";
 import type {
   CronAddCommand,
@@ -86,7 +85,7 @@ export async function handleCronCommand(
 ): Promise<boolean> {
   if (parsed.type === "cron_list") {
     try {
-      const tasks = listCronTasks({
+      const tasks = await listCronTasks({
         agent_id: parsed.agent_id,
         conversation_id: parsed.conversation_id,
       });
@@ -120,18 +119,15 @@ export async function handleCronCommand(
 
   if (parsed.type === "cron_add") {
     try {
-      if (isManagedCloudSandbox()) {
-        throw new Error(
-          "Local schedules cannot be created in a managed Cloud sandbox",
-        );
-      }
+      const executionError = getLocalCronExecutionError("created");
+      if (executionError) throw new Error(executionError);
       const scheduledFor = parsed.scheduled_for
         ? new Date(parsed.scheduled_for)
         : undefined;
       if (scheduledFor && Number.isNaN(scheduledFor.getTime())) {
         throw new Error("Invalid scheduled_for timestamp");
       }
-      const result = addCronTask({
+      const result = await addCronTask({
         agent_id: parsed.agent_id,
         conversation_id: parsed.conversation_id,
         name: parsed.name,
@@ -176,7 +172,7 @@ export async function handleCronCommand(
 
   if (parsed.type === "cron_get") {
     try {
-      const task = getCronTask(parsed.task_id);
+      const task = await getCronTask(parsed.task_id);
       safeSocketSend(
         socket,
         {
@@ -209,7 +205,7 @@ export async function handleCronCommand(
 
   if (parsed.type === "cron_runs") {
     try {
-      const page = readCronRunLogEntriesPage(
+      const page = await readCronRunLogEntriesPage(
         getCronRunLogPath(parsed.task_id),
         {
           jobId: parsed.task_id,
@@ -287,10 +283,9 @@ export async function handleCronCommand(
         ? ("cron_pause_response" as const)
         : ("cron_resume_response" as const);
     try {
-      if (parsed.type === "cron_resume" && isManagedCloudSandbox()) {
-        throw new Error(
-          "Local schedules cannot be resumed in a managed Cloud sandbox",
-        );
+      const executionError = getLocalCronExecutionError("resumed");
+      if (parsed.type === "cron_resume" && executionError) {
+        throw new Error(executionError);
       }
       let scheduledFor: Date | undefined;
       if (parsed.type === "cron_resume" && parsed.scheduled_for !== undefined) {
@@ -301,8 +296,8 @@ export async function handleCronCommand(
       }
       const result =
         parsed.type === "cron_pause"
-          ? pauseCronTask(parsed.task_id)
-          : resumeCronTask(parsed.task_id, scheduledFor);
+          ? await pauseCronTask(parsed.task_id)
+          : await resumeCronTask(parsed.task_id, scheduledFor);
       safeSocketSend(
         socket,
         {
@@ -329,7 +324,7 @@ export async function handleCronCommand(
           type: responseType,
           request_id: parsed.request_id,
           success: false,
-          found: getCronTask(parsed.task_id) !== null,
+          found: (await getCronTask(parsed.task_id).catch(() => null)) !== null,
           error:
             err instanceof Error
               ? err.message
@@ -354,7 +349,7 @@ export async function handleCronCommand(
         }
         scheduledForIso = scheduledFor.toISOString();
       }
-      const task = updateCronTask(parsed.task_id, (current) => {
+      const task = await updateCronTask(parsed.task_id, (current) => {
         if (parsed.name !== undefined) current.name = parsed.name;
         if (parsed.description !== undefined) {
           current.description = parsed.description;
@@ -406,8 +401,8 @@ export async function handleCronCommand(
 
   if (parsed.type === "cron_delete") {
     try {
-      const existingTask = getCronTask(parsed.task_id);
-      const found = deleteCronTask(parsed.task_id);
+      const existingTask = await getCronTask(parsed.task_id);
+      const found = await deleteCronTask(parsed.task_id);
       safeSocketSend(
         socket,
         {
@@ -443,7 +438,7 @@ export async function handleCronCommand(
   }
 
   try {
-    const deleted = deleteAllCronTasks(parsed.agent_id);
+    const deleted = await deleteAllCronTasks(parsed.agent_id);
     safeSocketSend(
       socket,
       {

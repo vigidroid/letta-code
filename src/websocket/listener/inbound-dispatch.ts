@@ -2,16 +2,17 @@ import { readMcpOriginatorDelivery } from "@/agent/mcp-originator-tokens";
 import type { InputCreateMessagePayload } from "@/types/protocol_v2";
 import type { ConversationRuntimeScope } from "@/types/runtime-scope";
 import { debugLog, isDebugEnabled } from "@/utils/debug";
+import { afterInputCommit } from "@/websocket/listener/state/input-output";
 import { getOrCreateProcessTransport } from "./connection";
 import {
   enqueueInboundUserMessage,
   getInboundClientMessageId,
 } from "./inbound-queue";
 import {
-  commitInputDisposition,
+  commitAdmittedInput,
   forgetQueuedInputDisposition,
   ordinaryInputIdentity,
-  reserveInputDisposition,
+  reserveAdmittedInput,
 } from "./input-disposition";
 import {
   attachTerminalConsumerToLiveAcceptedInput,
@@ -19,6 +20,7 @@ import {
 } from "./input-disposition-ownership";
 import { rollbackInputDisposition } from "./input-disposition-rollback";
 import { scheduleQueuePump, shouldQueueInboundMessage } from "./queue";
+import { holdQueuedInputHandoff } from "./queued-input-handoff";
 import {
   emitListenerStatus,
   evictConversationRuntimeIfIdle,
@@ -40,9 +42,6 @@ export function createIncomingMessage(
   scope: ConversationRuntimeScope,
   payload: InputCreateMessagePayload,
   connectionId?: ListenerConnectionId,
-  // The delivery fields' declared types live on InputCommand
-  // (protocol_v2.ts); they are unknown here because the raw wire frame is
-  // validated by readMcpOriginatorDelivery before either is trusted.
   frame?: {
     terminal_consumer_id?: string | null;
     super_run_id?: unknown;
@@ -50,18 +49,9 @@ export function createIncomingMessage(
     mcp_originator_generation?: unknown;
   },
 ): IncomingMessage {
-  // MCP originator delivery (USER_SCOPED_MCP_CONNECTIONS): the IncomingMessage
-  // carries just the super run id — it is persisted by the durable input
-  // ledger, and the token must never touch disk. The delivery rides the
-  // TOP-LEVEL relay frame (never inside the user-message payload, which is
-  // persisted), so it is read from the frame, not the payload. The token
-  // itself reaches the in-memory store only when the input is ACCEPTED (see
-  // recordMcpOriginatorDelivery in message-router's acknowledge path), so
-  // rejected/dropped inputs never strand credentials.
   const mcpOriginator = readMcpOriginatorDelivery(frame);
   const terminalConsumerId = frame?.terminal_consumer_id ?? undefined;
   if (Object.hasOwn(payload, "external_tool_scope_ids")) {
-    // Removed: every registered tool is visible to every turn of its runtime.
     debugLog("Listen", "Ignoring deprecated external_tool_scope_ids");
   }
   return {
@@ -106,9 +96,7 @@ export function dispatchInboundMessageWhenReady(params: {
   onInputAccepted?: (result: {
     accepted: boolean;
     disposition?: "started" | "queued";
-    /** True when the accept re-acks an already-admitted input (no new owner). */
     duplicate?: boolean;
-    /** Proof the durable ledger still shows a live owner for the input. */
     mayRecreateOwner?: () => boolean;
   }) => void;
   forgetQueuedInput?: typeof forgetQueuedInputDisposition;
@@ -135,10 +123,27 @@ export function dispatchInboundMessageWhenReady(params: {
     disposition?: "started" | "queued";
     duplicate?: boolean;
     mayRecreateOwner?: () => boolean;
-  }): void => {
-    if (inputAcknowledged) return;
+  }): void | Promise<void> => {
+    if (
+      inputAcknowledged ||
+      listener.acceptedInputDispositionLedger?.journal?.store.failed
+    )
+      return;
     inputAcknowledged = true;
-    onInputAccepted?.(result);
+    if (
+      result.accepted &&
+      result.mayRecreateOwner &&
+      listener.acceptedInputDispositionLedger?.journal
+    ) {
+      const attached = result.mayRecreateOwner();
+      result.mayRecreateOwner = () =>
+        attached && hasLiveAcceptedInputOwner(runtime, identity);
+    }
+    if (result.accepted)
+      return afterInputCommit(listener, runtime.key, () =>
+        onInputAccepted?.(result),
+      );
+    return onInputAccepted?.(result);
   };
   const recoverRetainedQueuedInput = (): void => {
     const retry = () => {
@@ -155,9 +160,6 @@ export function dispatchInboundMessageWhenReady(params: {
     setImmediate(retry);
   };
 
-  // The chained work below uses this exact runtime object. Reserve it so a
-  // preceding turn's post-cleanup eviction cannot unregister it first; a
-  // detached runtime projects WAITING_ON_INPUT for its whole turn.
   runtime.pendingInboundDispatches += 1;
   runtime.messageQueue = runtime.messageQueue
     .then(async () => {
@@ -165,13 +167,10 @@ export function dispatchInboundMessageWhenReady(params: {
         acknowledgeInput({ accepted: false });
         return;
       }
-      const admission = reserveInputDisposition(runtime, identity);
+      const admission = reserveAdmittedInput(runtime, identity);
       if (admission.kind === "duplicate") {
         const terminalConsumerId = incoming.terminalConsumerIds?.[0];
-        // Refresh-only re-ack: the originator token store may recreate a
-        // lost entry only while the durable ledger shows a live owner for
-        // this input; terminal tombstones fail the proof and stay rejected.
-        acknowledgeInput({
+        await acknowledgeInput({
           accepted: true,
           disposition: admission.disposition,
           duplicate: true,
@@ -199,10 +198,6 @@ export function dispatchInboundMessageWhenReady(params: {
           : {}),
         ...(identity ? { durableInputIdentities: [identity] } : {}),
       };
-      // Everything past the reservation runs inside this callback. An
-      // acknowledgement callback, the queue, or the turn itself can throw, and
-      // an uncommitted placeholder left behind would never expire and would
-      // reject the sender's stable-ID retry forever.
       try {
         if (
           isRuntimeTeleportPending(
@@ -216,15 +211,20 @@ export function dispatchInboundMessageWhenReady(params: {
           return;
         }
         if (shouldQueueInboundMessage(incoming)) {
-          // The replayable payload and queued disposition commit before the
-          // volatile enqueue and before acknowledgement. A crash at either
-          // boundary is recovered from the durable payload on process startup.
-          const committed = commitInputDisposition(
-            runtime,
-            reservation,
-            "queued",
-            { incoming: attributedIncoming, actingUserId },
-          );
+          const releaseHandoff = holdQueuedInputHandoff(runtime, reservation);
+          let committed: boolean;
+          try {
+            const pending = commitAdmittedInput(
+              runtime,
+              reservation,
+              "queued",
+              { incoming: attributedIncoming, actingUserId },
+            );
+            committed = typeof pending === "boolean" ? pending : await pending;
+          } finally {
+            releaseHandoff();
+          }
+          if (listener.intentionallyClosed) return;
           let accepted = false;
           try {
             accepted =
@@ -233,7 +233,7 @@ export function dispatchInboundMessageWhenReady(params: {
           } catch (error) {
             if (committed && !forgetQueuedInput(runtime, identity)) {
               recoverRetainedQueuedInput();
-              acknowledgeInput({ accepted: true, disposition: "queued" });
+              await acknowledgeInput({ accepted: true, disposition: "queued" });
               return;
             }
             throw error;
@@ -243,17 +243,24 @@ export function dispatchInboundMessageWhenReady(params: {
             if (committed) {
               if (!forgetQueuedInput(runtime, identity)) {
                 recoverRetainedQueuedInput();
-                acknowledgeInput({ accepted: true, disposition: "queued" });
+                await acknowledgeInput({
+                  accepted: true,
+                  disposition: "queued",
+                });
                 return;
               }
             } else {
               rollbackInputDisposition(runtime, reservation);
             }
           }
-          acknowledgeInput({
-            accepted: durablyAccepted,
-            ...(durablyAccepted ? { disposition: "queued" } : {}),
-          });
+          const reply = () =>
+            acknowledgeInput({
+              accepted: durablyAccepted,
+              ...(durablyAccepted ? { disposition: "queued" } : {}),
+            });
+          if (committed && !durablyAccepted)
+            await afterInputCommit(listener, runtime.key, reply);
+          else await reply();
           if (durablyAccepted) {
             scheduleQueuePump(runtime, socket, options, processQueuedTurn);
           }
@@ -265,17 +272,21 @@ export function dispatchInboundMessageWhenReady(params: {
           options.onStatusChange,
           options.connectionId,
         );
-        if (
-          !commitInputDisposition(runtime, reservation, "started", {
-            incoming: attributedIncoming,
-            actingUserId,
-          })
-        ) {
+        const pending = commitAdmittedInput(runtime, reservation, "started", {
+          incoming: attributedIncoming,
+          actingUserId,
+        });
+        if (!(typeof pending === "boolean" ? pending : await pending)) {
           rollbackInputDisposition(runtime, reservation);
           acknowledgeInput({ accepted: false });
           return;
         }
-        acknowledgeInput({ accepted: true, disposition: "started" });
+        const ack = acknowledgeInput({
+          accepted: true,
+          disposition: "started",
+        });
+        if (ack) await ack;
+        if (listener.intentionallyClosed) return;
         await processIncomingMessage(
           attributedIncoming,
           getOrCreateProcessTransport(listener),

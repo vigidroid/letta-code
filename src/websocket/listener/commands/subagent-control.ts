@@ -1,18 +1,30 @@
-import { getSubagents } from "@/agent/subagent-state";
+import { getSubagents, updateSubagent } from "@/agent/subagent-state";
+import type { SubagentResult } from "@/agent/subagents";
 import {
   getCurrentWorkingDirectory,
   runOutsideRuntimeContext,
   runWithRuntimeContext,
 } from "@/runtime-context";
 import {
+  hasActiveAntigravityTurn,
+  sendAntigravityMessage,
+} from "@/tools/impl/antigravity-session";
+import { REMOTE_SUBAGENT_MESSAGE_DEDUPE_PENDING_TTL_MS } from "@/tools/impl/claude-steer-timeouts";
+import {
+  hasActiveClaudeTurn,
   sendClaudeMessage,
   stopClaudeSession,
 } from "@/tools/impl/claude-stream-session";
 import {
+  hasActiveCodexTurn,
   sendCodexMessage,
   stopCodexSession,
 } from "@/tools/impl/codex-app-server";
-import { sendCursorMessage } from "@/tools/impl/cursor-session";
+import {
+  hasActiveCursorTurn,
+  ownsCursorSession,
+  sendCursorMessage,
+} from "@/tools/impl/cursor-session";
 import {
   buildExternalWorkerResumeEnv,
   type ExternalWorkerLaunchEnv,
@@ -23,12 +35,14 @@ import {
   scrubExternalWorkerResult,
 } from "@/tools/impl/external-coding-agent";
 import { trackExternalFollowupCompletion } from "@/tools/impl/external-coding-agent-task";
+import { resolveExternalCodingAgentSkillRoots } from "@/tools/impl/external-skill-workspaces";
 import {
   getNativeSessionOwner,
   type NativeSessionCaptureReservation,
   reportNativeSessionCaptureFailure,
   reserveNativeSessionCapture,
 } from "@/tools/impl/native-session-capture";
+import { readNativeSessionOwner } from "@/tools/impl/native-session-owner";
 import { backgroundTasks, getNextTaskId } from "@/tools/impl/process_manager";
 import { task_stop } from "@/tools/impl/task-stop";
 import type {
@@ -45,6 +59,8 @@ const responses = new Map<
   string,
   { expiresAt: number; response: Promise<SubagentMessageResponse> }
 >();
+
+const resumeStarts = new Map<string, Promise<void>>();
 
 function dedupeKey(command: SubagentMessageCommand): string {
   return JSON.stringify([
@@ -73,24 +89,27 @@ function finishUntrackedNativeCapture(
 }
 
 function findOwnedTask(runtime: ConversationRuntime, agentId: string) {
-  const subagent = getSubagents().find(
-    (entry) =>
-      entry.agentId === agentId && entry.parentAgentId === runtime.agentId,
+  const ids = new Set(
+    getSubagents()
+      .filter(
+        (entry) =>
+          entry.agentId === agentId && entry.parentAgentId === runtime.agentId,
+      )
+      .map((entry) => entry.id),
   );
-  if (!subagent) return undefined;
-  return [...backgroundTasks.entries()].find(
-    ([, task]) => task.subagentId === subagent.id,
+  const owned = [...backgroundTasks.entries()].filter(
+    ([, task]) => task.subagentId && ids.has(task.subagentId),
+  );
+  return (
+    owned.findLast(([, task]) => task.status === "running") ?? owned.at(-1)
   );
 }
 
-/**
- * Completed background tasks and their subagent rows are evicted within
- * minutes, but the native session stays resumable on disk. Fall back to the
- * record of which agent launched it.
- */
 function nativeSessionOwner(agentId: string) {
   const target = parseExternalCodingAgentId(agentId);
   if (!target || target.computer) return undefined;
+  if (target.type === "antigravity" || target.type === "cursor")
+    return readNativeSessionOwner(target.type, target.sessionId);
   if (target.type !== "claude-code" && target.type !== "codex")
     return undefined;
   return getNativeSessionOwner(
@@ -103,7 +122,29 @@ function ownsNativeSession(
   runtime: ConversationRuntime,
   agentId: string,
 ): boolean {
+  const target = parseExternalCodingAgentId(agentId);
+  if (runtime.agentId && target?.type === "cursor" && !target.computer)
+    return ownsCursorSession(runtime.agentId, target.sessionId);
   return nativeSessionOwner(agentId)?.agentId === runtime.agentId;
+}
+
+function ownsRegisteredWorker(
+  command: SubagentMessageCommand | SubagentStopCommand,
+  parent: ConversationRuntime,
+  deviceId: string | undefined,
+  owner = nativeSessionOwner(command.agent_id),
+): boolean {
+  const workerId = command.worker_session_id;
+  return (
+    owner !== undefined &&
+    owner.agentId === parent.agentId &&
+    owner.conversationId === parent.conversationId &&
+    (workerId === undefined ||
+      workerId === command.agent_id ||
+      workerId === parseExternalCodingAgentId(command.agent_id)?.sessionId ||
+      (deviceId !== undefined &&
+        workerId === `${command.agent_id}@${deviceId}`))
+  );
 }
 
 function subagentAccessError(agentId: string): string {
@@ -141,7 +182,10 @@ export async function handleSubagentMessageCommand(
   deps: {
     sendClaude?: typeof sendClaudeMessage;
     sendCodex?: typeof sendCodexMessage;
+    sendCursor?: typeof sendCursorMessage;
     track?: typeof trackExternalFollowupCompletion;
+    deviceId?: string;
+    hasActiveTurn?: () => boolean;
     reserveCapture?: typeof reserveNativeSessionCapture;
     workerEnv?: ExternalWorkerResumeEnvDependencies;
     now?: () => number;
@@ -155,6 +199,7 @@ export async function handleSubagentMessageCommand(
   const cached = responses.get(key);
   if (cached) return cached.response;
 
+  let resumeStarted: Promise<void> | undefined;
   const response = (async (): Promise<SubagentMessageResponse> => {
     const base = {
       type: "subagent_message_response" as const,
@@ -178,6 +223,13 @@ export async function handleSubagentMessageCommand(
       if (!target.sessionId)
         throw new Error("External coding agent ID has no session ID");
       const sessionId = target.sessionId;
+      const owner = nativeSessionOwner(command.agent_id);
+      const workerSessionId = command.worker_session_id;
+      if (
+        (command.persist_status || workerSessionId !== undefined) &&
+        !ownsRegisteredWorker(command, parent, deps.deviceId, owner)
+      )
+        throw new Error(subagentAccessError(command.agent_id));
       const traceContext = {
         parent_agent_id: parent.agentId,
         parent_conversation_id: parent.conversationId,
@@ -189,118 +241,198 @@ export async function handleSubagentMessageCommand(
 
       let captureReservation: NativeSessionCaptureReservation | undefined;
       const source = target.type === "claude-code" ? "claude_code" : "codex";
-      const secrets =
-        target.type === "cursor"
-          ? await resolveExternalCodingAgentSecretEnv(parent.agentId)
-          : {};
-      // A resumed worker process needs the same environment as a launch.
+      let secrets: Record<string, string> = {};
       let worker: ExternalWorkerLaunchEnv | undefined;
-      const receipt = await runOutsideRuntimeContext(() =>
-        runWithRuntimeContext(runtimeContext(parent, command), async () => {
-          if (target.type !== "cursor")
+      const context = runtimeContext(parent, command);
+      const send = (signal?: AbortSignal) =>
+        runOutsideRuntimeContext(() =>
+          runWithRuntimeContext(context, async () => {
+            signal?.throwIfAborted();
+            const options = {
+              prompt: command.message,
+              signal,
+              parentAgentId: command.runtime.agent_id,
+              cwd: getCurrentWorkingDirectory(),
+            };
+            if (target.type === "cursor") {
+              secrets = await (
+                deps.workerEnv?.resolveSecretEnv ??
+                resolveExternalCodingAgentSecretEnv
+              )(options.parentAgentId);
+              signal?.throwIfAborted();
+              return (deps.sendCursor ?? sendCursorMessage)(
+                {
+                  ...options,
+                  sessionId,
+                  parentConversationId: parent.conversationId,
+                },
+                { ...process.env, ...secrets },
+                secrets,
+              );
+            }
             worker = await buildExternalWorkerResumeEnv(
               {
-                parentAgentId: command.runtime.agent_id,
+                parentAgentId: options.parentAgentId,
                 actingUserId: command.runtime.acting_user_id,
               },
               deps.workerEnv,
             );
-          return target.type === "cursor"
-            ? sendCursorMessage(
-                {
-                  sessionId,
-                  prompt: command.message,
-                  parentAgentId: command.runtime.agent_id,
-                  cwd: getCurrentWorkingDirectory(),
-                },
-                { ...process.env, ...secrets },
-                secrets,
-              )
-            : target.type === "claude-code"
+            signal?.throwIfAborted();
+            const tracedOptions = {
+              ...options,
+              traceContext: {
+                ...traceContext,
+                secretValues: Object.values(worker.secretEnv),
+              },
+              mcpReminder: worker.mcpReminder,
+            };
+            if (target.type === "antigravity")
+              return sendAntigravityMessage(
+                { ...tracedOptions, resumeSessionId: sessionId },
+                worker.env,
+                worker.secretEnv,
+              );
+            const nativeOptions = {
+              ...tracedOptions,
+              skillRoots: resolveExternalCodingAgentSkillRoots(
+                options.cwd,
+                options.parentAgentId,
+                owner?.cloudSkillRepositories,
+                deps.workerEnv?.env ?? process.env,
+              ),
+              beforeStart: async () => {
+                signal?.throwIfAborted();
+                captureReservation = await (
+                  deps.reserveCapture ?? reserveNativeSessionCapture
+                )(source, sessionId, {
+                  agentId: command.runtime.agent_id,
+                  conversationId: command.runtime.conversation_id,
+                  actingUserId: command.runtime.acting_user_id,
+                });
+              },
+            };
+            return target.type === "claude-code"
               ? (deps.sendClaude ?? sendClaudeMessage)(
-                  {
-                    traceContext: {
-                      ...traceContext,
-                      secretValues: Object.values(worker?.secretEnv ?? {}),
-                    },
-                    sessionId: target.sessionId,
-                    prompt: command.message,
-                    parentAgentId: command.runtime.agent_id,
-                    cwd: getCurrentWorkingDirectory(),
-                    mcpReminder: worker?.mcpReminder,
-                    beforeStart: async () => {
-                      captureReservation = await (
-                        deps.reserveCapture ?? reserveNativeSessionCapture
-                      )(source, sessionId, {
-                        agentId: command.runtime.agent_id,
-                        conversationId: command.runtime.conversation_id,
-                        actingUserId: command.runtime.acting_user_id,
-                      });
-                    },
-                  },
-                  { env: worker?.env },
+                  { ...nativeOptions, sessionId },
+                  { env: worker.env },
                 )
               : (deps.sendCodex ?? sendCodexMessage)(
-                  {
-                    traceContext: {
-                      ...traceContext,
-                      secretValues: Object.values(worker?.secretEnv ?? {}),
-                    },
-                    threadId: target.sessionId,
-                    prompt: command.message,
-                    parentAgentId: command.runtime.agent_id,
-                    cwd: getCurrentWorkingDirectory(),
-                    mcpReminder: worker?.mcpReminder,
-                    beforeStart: async () => {
-                      captureReservation = await (
-                        deps.reserveCapture ?? reserveNativeSessionCapture
-                      )(source, sessionId, {
-                        agentId: command.runtime.agent_id,
-                        conversationId: command.runtime.conversation_id,
-                        actingUserId: command.runtime.acting_user_id,
-                      });
-                    },
-                  },
-                  { env: worker?.env },
+                  { ...nativeOptions, threadId: sessionId },
+                  { env: worker.env },
                 );
-        }),
-      );
-      if (receipt.mode === "steered")
-        return { ...base, success: true, delivery: "steered" };
-      if (!receipt.completion || !receipt.interrupt)
-        throw new Error("External coding agent returned an incomplete receipt");
-      const secretEnv = worker?.secretEnv;
-      const completion = secretEnv
-        ? receipt.completion.then((result) =>
-            scrubExternalWorkerResult(result, secretEnv),
-          )
-        : receipt.completion;
-      try {
-        (deps.track ?? trackExternalFollowupCompletion)({
+          }),
+        );
+      const scrub = (result: SubagentResult) =>
+        scrubExternalWorkerResult(result, worker?.secretEnv ?? secrets);
+      const track = (
+        completion: Promise<SubagentResult>,
+        interrupt: () => Promise<void>,
+      ) => {
+        const tracked = (deps.track ?? trackExternalFollowupCompletion)({
           taskId: traceContext.task_id,
           type: target.type,
           agentId: command.agent_id,
           message: command.message,
           parentScope: {
-            agentId: parent.agentId,
-            conversationId: parent.conversationId,
+            agentId: command.runtime.agent_id,
+            conversationId: command.runtime.conversation_id,
             actingUserId: command.runtime.acting_user_id,
           },
           completion,
-          interrupt: receipt.interrupt,
-          captureReservation,
+          interrupt,
+          get captureReservation() {
+            return captureReservation;
+          },
           toolCallId: command.tool_call_id,
-          // This handler always runs on the worker, for a parent runtime that
-          // only exists here as a sideband control scope. Mirror the
-          // `notify: "caller"` launch contract: publish the result back to the
-          // caller and let its own listener raise the notice. Emitting it here
-          // would start a turn on the caller's conversation from the worker's
-          // machine, and claiming the runtime would make Cloud route the
-          // caller's deliveries to this sandbox.
-          publishResult: true,
-          emitCompletionNotification: false,
+          persistedWorkerSessionId: workerSessionId,
+          publishResult: !command.persist_status,
+          emitCompletionNotification: Boolean(
+            command.notify_parent_on_completion,
+          ),
           claimsParentRuntime: false,
         });
+        updateSubagent(tracked.subagentId, { agentId: command.agent_id });
+      };
+
+      const active =
+        deps.hasActiveTurn?.() ??
+        (target.type === "codex"
+          ? hasActiveCodexTurn(sessionId)
+          : target.type === "claude-code"
+            ? hasActiveClaudeTurn(sessionId)
+            : target.type === "cursor"
+              ? hasActiveCursorTurn(command.runtime.agent_id, sessionId)
+              : hasActiveAntigravityTurn(command.runtime.agent_id, sessionId));
+      const resumeKey = JSON.stringify([
+        command.runtime.agent_id,
+        command.agent_id,
+      ]);
+      const pending = resumeStarts.get(resumeKey);
+      if (pending || !active) {
+        const controller = new AbortController();
+        let interruptTurn: (() => Promise<void>) | undefined;
+        const interrupt = async () => {
+          controller.abort(new Error("Stopped by parent"));
+          await interruptTurn?.();
+        };
+        const started = Promise.withResolvers<void>();
+        const completion = Promise.resolve().then(async () => {
+          try {
+            await pending;
+            const receipt = await send(controller.signal);
+            if (receipt.mode === "steered") {
+              controller.signal.throwIfAborted();
+              return { agentId: command.agent_id, report: "", success: true };
+            }
+            if (!receipt.completion || !receipt.interrupt)
+              throw new Error(
+                "External coding agent returned an incomplete receipt",
+              );
+            interruptTurn = receipt.interrupt;
+            if (controller.signal.aborted)
+              await interruptTurn().catch(() => undefined);
+            started.resolve();
+            return scrub(await receipt.completion);
+          } catch (error) {
+            return scrub({
+              agentId: command.agent_id,
+              runtimeSessionId: sessionId,
+              success: false,
+              report: "",
+              error: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            started.resolve();
+          }
+        });
+        try {
+          track(completion, interrupt);
+        } catch (error) {
+          await interrupt();
+          throw error;
+        }
+        resumeStarted = started.promise;
+        resumeStarts.set(resumeKey, resumeStarted);
+        void resumeStarted.then(() => {
+          if (resumeStarts.get(resumeKey) === started.promise)
+            resumeStarts.delete(resumeKey);
+        });
+        return { ...base, success: true, delivery: "resumed" };
+      }
+
+      const receipt = await send();
+      if (receipt.mode === "steered" || receipt.mode === "continued")
+        return {
+          ...base,
+          success: true,
+          delivery:
+            "queued" in receipt && receipt.queued ? "queued" : "steered",
+        };
+      if (!receipt.completion || !receipt.interrupt)
+        throw new Error("External coding agent returned an incomplete receipt");
+      const completion = receipt.completion.then(scrub);
+      try {
+        track(completion, receipt.interrupt);
       } catch (error) {
         await receipt.interrupt().catch(() => undefined);
         finishUntrackedNativeCapture(
@@ -321,18 +453,28 @@ export async function handleSubagentMessageCommand(
     }
   })();
   responses.set(key, {
-    expiresAt: now + DEDUPE_TTL_MS,
+    expiresAt: now + REMOTE_SUBAGENT_MESSAGE_DEDUPE_PENDING_TTL_MS,
     response,
   });
   const result = await response;
-  if (!result.success && responses.get(key)?.response === response)
-    responses.delete(key);
+  const finishDedupe = () => {
+    if (responses.get(key)?.response !== response) return;
+    if (!result.success) responses.delete(key);
+    else
+      responses.set(key, {
+        expiresAt: (deps.now ?? Date.now)() + DEDUPE_TTL_MS,
+        response,
+      });
+  };
+  if (resumeStarted) void resumeStarted.then(finishDedupe);
+  else finishDedupe();
   return result;
 }
 
 export async function handleSubagentStopCommand(
   command: SubagentStopCommand,
   parent: ConversationRuntime,
+  deviceId?: string,
 ): Promise<SubagentStopResponse> {
   const base: SubagentStopResponse = {
     type: "subagent_stop_response",
@@ -347,6 +489,11 @@ export async function handleSubagentStopCommand(
     parent.conversationId !== command.runtime.conversation_id
   )
     return { ...base, error: "Parent runtime does not match the stop request" };
+  if (
+    command.worker_session_id !== undefined &&
+    !ownsRegisteredWorker(command, parent, deviceId)
+  )
+    return { ...base, error: subagentAccessError(command.agent_id) };
   const owned = findOwnedTask(parent, command.agent_id);
   let nativeStopped = false;
   if (!owned && ownsNativeSession(parent, command.agent_id)) {
@@ -366,7 +513,6 @@ export async function handleSubagentStopCommand(
     }
   }
   if (!owned) {
-    // Its task was evicted after it finished: nothing is left to stop.
     if (ownsNativeSession(parent, command.agent_id))
       return {
         ...base,

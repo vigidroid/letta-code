@@ -9,6 +9,11 @@ import {
 } from "@/backend/backend-mode";
 import { runWithRuntimeContext } from "@/runtime-context";
 import { settingsManager } from "@/settings-manager";
+import {
+  clearPendingMessages,
+  setMessageQueueAdder,
+} from "@/utils/message-queue-bridge";
+import type { GitHubPullRequestSnapshot } from "./github-pull-request-types";
 import { monitor } from "./monitor";
 import { withMonitorState } from "./monitor-state";
 import {
@@ -16,6 +21,7 @@ import {
   clearBackgroundProcessCleanup,
 } from "./process_manager";
 import { task_stop } from "./task-stop";
+import { watch_pr } from "./watch-pr";
 
 const originalMode = resolveBackendMode();
 const originalHome = process.env.HOME;
@@ -23,6 +29,8 @@ const originalUrl = process.env.LETTA_BASE_URL;
 let home: string;
 let server: ReturnType<typeof Bun.serve>;
 let rejectCreate: boolean;
+let legacyServer: boolean;
+let legacyValidation: "generic" | "zod";
 let rejectFirstPatch: boolean;
 let rejectUpdates: boolean;
 let requests: Array<{ method: string; actor: string | null; body: unknown }>;
@@ -37,15 +45,44 @@ beforeEach(async () => {
   await settingsManager.initialize();
   setConfiguredBackendMode("api");
   rejectCreate = false;
+  legacyServer = false;
+  legacyValidation = "generic";
+  setMessageQueueAdder(() => {});
+  clearPendingMessages();
   rejectFirstPatch = false;
   rejectUpdates = false;
   requests = [];
   record = undefined;
-  // HTTP protocol fixture: lifecycle sources and the API request client are real.
   server = Bun.serve({
     port: 0,
     async fetch(request) {
+      if (request.method === "GET")
+        return Response.json(record ?? { detail: "Not found" }, {
+          status: record ? 200 : 404,
+        });
       const body = (await request.json()) as Partial<MonitorState>;
+      if (
+        legacyServer &&
+        (body.args ||
+          body.expires_at !== undefined ||
+          ["stopped", "expired", "paused"].includes(body.status ?? ""))
+      )
+        return Response.json(
+          legacyValidation === "generic"
+            ? { detail: "Invalid request" }
+            : {
+                issues: [
+                  request.method === "POST"
+                    ? {
+                        code: "unrecognized_keys",
+                        keys: ["expires_at", "args"],
+                        path: [],
+                      }
+                    : { code: "invalid_enum_value", path: ["status"] },
+                ],
+              },
+          { status: 400 },
+        );
       requests.push({
         method: request.method,
         actor: request.headers.get("X-Letta-Acting-User-Id"),
@@ -72,6 +109,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setMessageQueueAdder(null);
+  clearPendingMessages();
   for (const [id, process] of backgroundProcesses) {
     if (existingProcessIds.has(id)) continue;
     process.completionNotificationSuppressed = true;
@@ -125,9 +164,9 @@ test("server ID, captured actor and redacted metadata survive a stop in another 
     },
     () =>
       monitor({
-        description: "Wait for sentinel-secret",
+        description: 'Wait for sentinel-"secret',
         command: source,
-        secretEnv: { SENTINEL: "sentinel-secret" },
+        secretEnv: { SENTINEL: 'sentinel-"secret' },
         persistent: true,
         parentScope: scope,
       }),
@@ -139,11 +178,14 @@ test("server ID, captured actor and redacted metadata survive a stop in another 
     device_id: "device-test",
     status: "running",
   });
-  expect(record?.description).not.toContain("sentinel-secret");
+  expect(record?.description).not.toContain('sentinel-"secret');
+  expect(record?.args).not.toHaveProperty("secretEnv");
+  expect(record?.args?.description).not.toContain('sentinel-"secret');
+
   await runWithRuntimeContext({ actingUserId: "user-stopper" }, () =>
     task_stop({ task_id: result.taskId }),
   );
-  expect(record?.status).toBe("failed");
+  expect(record?.status).toBe("stopped");
   expect(requests.every((request) => request.actor === "user-starter")).toBe(
     true,
   );
@@ -247,3 +289,143 @@ test("a failed status write does not report a stopped process as still running",
     rejectUpdates = false;
   }
 });
+
+test("resume restores saved arguments under the same id without creating a row", async () => {
+  const started = await monitor({
+    description: "Resume saved command",
+    command: `"${process.execPath}" -e "setInterval(() => {}, 1000)"`,
+    persistent: true,
+    parentScope: scope,
+  });
+  await task_stop({ task_id: started.taskId });
+  if (!record) throw new Error("Missing saved monitor");
+  record.status = "paused";
+  record.expires_at = new Date(Date.now() + 60000).toISOString();
+  const resumed = await monitor({ resume: started.taskId, parentScope: scope });
+  expect(resumed.taskId).toBe(started.taskId);
+  expect(String(record.status)).toBe("running");
+  expect(record.description).toBe("Resume saved command");
+  expect(requests.filter((request) => request.method === "POST")).toHaveLength(
+    1,
+  );
+  await task_stop({ task_id: resumed.taskId });
+  expect(String(record.status)).toBe("stopped");
+});
+
+test("expired resumes never start a process and timeout persists expired", async () => {
+  const started = await monitor({
+    description: "Short watch",
+    command: `"${process.execPath}" -e "setInterval(() => {}, 1000)"`,
+    timeout_ms: 1000,
+    parentScope: scope,
+  });
+  const deadline = Date.now() + 6000;
+  while (record?.status !== "expired" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  expect(record?.status).toBe("expired");
+  if (!record) throw new Error("Missing saved monitor");
+  record.status = "paused";
+  record.expires_at = new Date(Date.now() - 1000).toISOString();
+  await expect(
+    monitor({ resume: started.taskId, parentScope: scope }),
+  ).rejects.toThrow("has expired");
+  expect(String(record.status)).toBe("expired");
+  expect(backgroundProcesses.get(started.taskId)?.status).toBe("failed");
+}, 10000);
+
+test.each(["generic", "zod"] as const)(
+  "strict older servers still create and stop monitors (%s)",
+  async (validation) => {
+    legacyValidation = validation;
+    legacyServer = true;
+    const started = await monitor({
+      description: "Legacy compatibility",
+      command: `"${process.execPath}" -e "setInterval(() => {}, 1000)"`,
+      persistent: true,
+      parentScope: scope,
+    });
+    expect(record?.args).toBeUndefined();
+    expect((await task_stop({ task_id: started.taskId })).killed).toBe(true);
+    expect(record?.status).toBe("failed");
+  },
+);
+
+test.each([
+  { name: "omitted", input: undefined, saved: undefined },
+  { name: "blank", input: " \n ", saved: undefined },
+  {
+    name: "present",
+    input: "  Check deploy for <release>  ",
+    saved: "Check deploy for <release>",
+  },
+])(
+  "WatchPR saves and restores a watch with note $name",
+  async ({ input, saved }) => {
+    const url = "https://github.com/example/repo/pull/1";
+    const open: GitHubPullRequestSnapshot = {
+      ref: { owner: "example", repo: "repo", number: 1, url },
+      headSha: "a".repeat(40),
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "CLEAN",
+      reviewDecision: "APPROVED",
+      readinessConfirmed: true,
+      checks: [],
+      checkAttempts: [],
+      comments: [],
+      reviews: [],
+      reviewThreads: [],
+    };
+    const started = await watch_pr(
+      { url, notify_on: ["merged"], note: input, parentScope: scope },
+      { fetchSnapshot: async () => open },
+    );
+    await task_stop({ task_id: started.taskId });
+    if (!record) throw new Error("Missing saved watch");
+    expect(record.args).toEqual({
+      url,
+      notify_on: ["merged"],
+      ...(saved && { note: saved }),
+    });
+    record.status = "paused";
+    record.started_at = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+
+    const { promise: notification, resolve: onNotification } =
+      Promise.withResolvers<string>();
+    setMessageQueueAdder((message) => {
+      if (message.kind === "task_notification") onNotification(message.text);
+    });
+    const { promise: poll, resolve: releasePoll } =
+      Promise.withResolvers<void>();
+    let reads = 0;
+    const resumed = await watch_pr(
+      { resume: started.taskId, parentScope: scope },
+      {
+        fetchSnapshot: async () =>
+          reads++ === 0 ? open : { ...open, state: "MERGED" },
+        wait: () => poll,
+      },
+    );
+    expect(resumed.taskId).toBe(started.taskId);
+    expect(String(record.status)).toBe("running");
+    expect(resumed.content[0]?.text).toContain("It will report merged");
+    expect(
+      requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(1);
+
+    releasePoll();
+    const text = await notification;
+    expect(text).toContain("<task-notification>");
+    expect(text).toContain("PR merged at aaaaaaa");
+    if (saved) {
+      expect(text).toContain("Note written 2h ago.");
+      expect(text).toContain("Stale note alert");
+      expect(text).toContain("Note: Check deploy for &lt;release&gt;");
+    } else {
+      expect(text).not.toContain("Note written");
+      expect(text).not.toContain("Stale note alert");
+    }
+  },
+);

@@ -99,6 +99,7 @@ async function run(
         "Read",
         "Write",
         "Agent",
+        "Handoff",
         "SendAgentMessage",
         "AskUserQuestion",
         "Workflow",
@@ -364,8 +365,6 @@ test("a script still running after the foreground wait yields, and TaskStop abor
   expect(queued).toHaveLength(0);
 });
 
-// The manager, CodeMode runtime, schema discovery, and permissions are real;
-// only the hosting harness transport is replaced with an in-process executor.
 test("scripts discover and call captured harness-provided tools through the manager", async () => {
   const calls: unknown[] = [];
   registerExternalTools([
@@ -390,8 +389,6 @@ test("scripts discover and call captured harness-provided tools through the mana
       input,
       conversationId: context?.tool.runtime?.conversationId,
     });
-    // Registrations can change while a turn is running: discovery and calls
-    // must continue using the turn's captured definitions and executor.
     clearExternalTools();
     return {
       content: [{ type: "text", text: `thread:${input.thread}` }],
@@ -441,12 +438,13 @@ test("approval-required harness tools fail closed without invoking the transport
   expect(called).toBe(false);
 });
 
-test("Agent and SendAgentMessage are callable and discoverable while interactive orchestration tools stay excluded", async () => {
+test("Agent, Handoff, and SendAgentMessage are callable and discoverable while interactive orchestration tools stay excluded", async () => {
   const { preparedToolContext } =
     await prepareToolExecutionContextForResolvedTarget({
       toolsetPreference: "letta",
       clientToolAllowlist: [
         "Agent",
+        "Handoff",
         "SendAgentMessage",
         "AskUserQuestion",
         "Workflow",
@@ -462,7 +460,7 @@ test("Agent and SendAgentMessage are callable and discoverable while interactive
       const scope = await createScriptToolScope(null);
       try {
         const listed = (await scope.listTools()).map((t) => t.name);
-        for (const name of ["Agent", "SendAgentMessage"]) {
+        for (const name of ["Agent", "Handoff", "SendAgentMessage"]) {
           expect(scope.builtinToolNames).toContain(name);
           expect(listed).toContain(name);
           await expect(scope.callTool(name, {})).rejects.toThrow(
@@ -479,9 +477,10 @@ test("Agent and SendAgentMessage are callable and discoverable while interactive
     },
   );
   const result = await run(
-    `return [typeof tools.Agent, typeof tools.SendAgentMessage, typeof tools.AskUserQuestion, typeof tools.Workflow, typeof tools.CodeMode];`,
+    `return [typeof tools.Agent, typeof tools.Handoff, typeof tools.SendAgentMessage, typeof tools.AskUserQuestion, typeof tools.Workflow, typeof tools.CodeMode];`,
   );
   expect(JSON.parse(result.toolReturn as string).result).toEqual([
+    "function",
     "function",
     "function",
     "undefined",
@@ -491,13 +490,11 @@ test("Agent and SendAgentMessage are callable and discoverable while interactive
 });
 
 test.skipIf(process.platform === "win32")(
-  "a script-launched Agent delivers its background notification to the invoking conversation",
+  "a script-launched Handoff delivers its background notification to the invoking conversation",
   async () => {
     const originalPath = process.env.PATH;
     const bin = join(home, "bin");
     mkdirSync(bin);
-    // Replace only the external model CLI. The Agent implementation, background
-    // task lifecycle, manager context, and notification queue remain real.
     writeFileSync(
       join(bin, "claude"),
       `#!${process.execPath}
@@ -517,7 +514,7 @@ rl.on("line", line => {
     process.env.PATH = `${bin}:${originalPath}`;
     try {
       const result = await run(
-        `return await tools.Agent({
+        `return await tools.Handoff({
       harness: 'claude-code', fork_context: false, prompt: 'Perform a task', description: 'Script task', mcp: {inherit: false}
     });`,
         "unrestricted",

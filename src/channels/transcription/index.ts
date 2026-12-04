@@ -1,15 +1,7 @@
-/**
- * Voice memo transcription via OpenAI.
- *
- * Minimal: one API call, no format conversion, no chunking.
- * Telegram voice memos are .ogg/opus which OpenAI transcription supports
- * natively.
- */
-
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
+import { runBoundedChild } from "@/utils/bounded-child";
 
 export interface TranscriptionResult {
   success: boolean;
@@ -59,18 +51,21 @@ function audioMimeTypeForPath(localPath: string): string {
   }
 }
 
-function prepareOpenAiTranscriptionFile(localPath: string): {
+async function prepareOpenAiTranscriptionFile(
+  localPath: string,
+  signal?: AbortSignal,
+): Promise<{
   localPath: string;
-  cleanup?: () => void;
-} {
+  cleanup?: () => Promise<void>;
+}> {
   if (OPENAI_SUPPORTED_AUDIO_EXTENSIONS.has(extname(localPath).toLowerCase())) {
     return { localPath };
   }
 
-  const tempDir = mkdtempSync(join(tmpdir(), "letta-transcription-"));
+  const tempDir = await mkdtemp(join(tmpdir(), "letta-transcription-"));
   const convertedPath = join(tempDir, `${basename(localPath)}.m4a`);
   try {
-    execFileSync(
+    await runBoundedChild(
       "ffmpeg",
       [
         "-y",
@@ -81,12 +76,16 @@ function prepareOpenAiTranscriptionFile(localPath: string): {
         "-vn",
         "-c:a",
         "aac",
+        "-fs",
+        String(25 * 1024 * 1024 + 1),
         convertedPath,
       ],
-      { stdio: "ignore", timeout: TRANSCRIPTION_TIMEOUT_MS },
+      { timeoutMs: TRANSCRIPTION_TIMEOUT_MS, signal },
     );
+    if ((await stat(convertedPath)).size > 25 * 1024 * 1024)
+      throw new Error("converted audio exceeds the upload limit");
   } catch (error) {
-    rmSync(tempDir, { recursive: true, force: true });
+    await rm(tempDir, { recursive: true, force: true });
     throw new Error(
       `Unsupported audio format ${extname(localPath).replace(/^\./, "") || "unknown"}; ffmpeg conversion failed. ffmpeg is required to transcribe this audio format; install ffmpeg on the channel listener machine. ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -94,21 +93,17 @@ function prepareOpenAiTranscriptionFile(localPath: string): {
 
   return {
     localPath: convertedPath,
-    cleanup: () => rmSync(tempDir, { recursive: true, force: true }),
+    cleanup: () => rm(tempDir, { recursive: true, force: true }),
   };
 }
 
-/** Check whether an API key is available for transcription. */
 export function isTranscriptionConfigured(): boolean {
   return !!process.env.OPENAI_API_KEY;
 }
 
-/**
- * Transcribe a local audio file using OpenAI's transcription API.
- * Never throws; returns { success: false, error } on failure.
- */
 export async function transcribeAudioFile(
   localPath: string,
+  signal?: AbortSignal,
 ): Promise<TranscriptionResult> {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -119,9 +114,9 @@ export async function transcribeAudioFile(
   }
 
   try {
-    const prepared = prepareOpenAiTranscriptionFile(localPath);
+    const prepared = await prepareOpenAiTranscriptionFile(localPath, signal);
     try {
-      const buffer = readFileSync(prepared.localPath);
+      const buffer = await readFile(prepared.localPath, { signal });
       const filename = basename(prepared.localPath);
 
       const formData = new FormData();
@@ -142,7 +137,9 @@ export async function transcribeAudioFile(
           method: "POST",
           headers: { Authorization: `Bearer ${apiKey}` },
           body: formData,
-          signal: controller.signal,
+          signal: signal
+            ? AbortSignal.any([controller.signal, signal])
+            : controller.signal,
         });
 
         if (!response.ok) {
@@ -159,7 +156,7 @@ export async function transcribeAudioFile(
         clearTimeout(timeout);
       }
     } finally {
-      prepared.cleanup?.();
+      await prepared.cleanup?.();
     }
   } catch (error) {
     return {

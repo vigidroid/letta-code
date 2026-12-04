@@ -1,4 +1,4 @@
-import type { CronTask } from "./cron-file";
+import type { CronTask } from "./cron-task-data";
 import { formatScheduledTaskPrompt } from "./scheduled-task-prompt";
 
 export {
@@ -11,9 +11,7 @@ export {
 } from "./scheduled-task-prompt";
 
 export interface CronPromptTiming {
-  /** The schedule occurrence that caused this turn to fire. */
   intendedOccurrence: Date;
-  /** Authoritative time captured by the scheduler when the turn is enqueued. */
   schedulerNow: Date;
 }
 
@@ -51,5 +49,6 @@ export function formatCronPrompt(
         }
       : { type: "one-off" },
     prompt: task.prompt,
+    promptWrittenAt: new Date(task.created_at),
   });
 }

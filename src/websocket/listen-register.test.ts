@@ -78,10 +78,10 @@ describe("registerWithCloud", () => {
           architecture: process.arch,
         },
         supportsPairedListenerGenerations: true,
+        launch_subagent_reasoning_effort: true,
         supportsComputerLinkCredentialBootstrap: true,
       },
     });
-    // Not provided → omitted so legacy servers see an unchanged payload
     expect(body).not.toHaveProperty("listenerInstanceId");
   });
 

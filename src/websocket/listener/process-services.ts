@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import {
-  getSubagents,
-  subscribe as subscribeToSubagentState,
+  getSubagentById,
+  subscribeToSubagentOwners,
   subscribeToStreamEvents as subscribeToSubagentStreamEvents,
 } from "@/agent/subagent-state";
 import { stopScheduler as stopCronScheduler } from "@/cron/scheduler";
@@ -27,6 +27,8 @@ import {
   evictConversationRuntimeIfIdle,
   getActiveRuntime,
   getConversationRuntime,
+  getConversationRuntimeKey,
+  isSidebandOnlyScope,
 } from "./runtime";
 import { clearSubagentSnapshotCache } from "./subagent-state-cache";
 import { isRuntimeTeleportPending } from "./teleport";
@@ -53,49 +55,20 @@ export function installProcessEventRouting(params: {
   ) => {
     const transport = runtime.transport ?? runtime.socket;
     if (!transport || !isListenerTransportOpen(transport)) {
-      // Nothing was delivered, so the next connection starts from full state.
       clearSubagentSnapshotCache(runtime);
       return;
     }
     emitSubagentStateUpdate(transport, runtime, scope, TO_SUBSCRIBERS, options);
   };
-  type SnapshotScope = { agent_id: string | null; conversation_id: string };
-  let previousOwnerScopes = new Map<string, SnapshotScope>();
-  runtime._unsubscribeSubagentState = subscribeToSubagentState(() => {
-    const ownerScopes = new Map<string, SnapshotScope>();
-    for (const subagent of getSubagents()) {
-      if (!subagent.parentAgentId) continue;
-      const scope = {
-        agent_id: subagent.parentAgentId,
-        conversation_id: subagent.parentConversationId ?? "default",
-      };
-      ownerScopes.set(JSON.stringify(scope), scope);
-    }
-    // A launch runtime can be evicted before its final subagent update.
-    // Keep the previous owners for one update so removal also sends empty state.
-    const scopes = new Map([...previousOwnerScopes, ...ownerScopes]);
-    previousOwnerScopes = ownerScopes;
-    for (const conversationRuntime of runtime.conversationRuntimes.values()) {
-      const scope = {
-        agent_id: conversationRuntime.agentId,
-        conversation_id: conversationRuntime.conversationId,
-      };
-      scopes.set(JSON.stringify(scope), scope);
-    }
-    if (scopes.size === 0) {
-      emitSubagentState();
-      return;
-    }
-    for (const scope of scopes.values()) {
-      emitSubagentState(scope, { onlyIfChanged: true });
-    }
+  runtime._unsubscribeSubagentState = subscribeToSubagentOwners((scope) => {
+    emitSubagentState(scope, { onlyIfChanged: true });
   });
 
   runtime._unsubscribeSubagentStreamEvents?.();
   runtime._unsubscribeSubagentStreamEvents = subscribeToSubagentStreamEvents(
     (subagentId, event) => {
       if (!isListenerTransportOpen(processTransport)) return;
-      const subagent = getSubagents().find((entry) => entry.id === subagentId);
+      const subagent = getSubagentById(subagentId);
       if (event.type === "memory_updated") {
         if (subagent?.parentAgentId) {
           emitProtocolV2Message(
@@ -132,14 +105,15 @@ export function installProcessEventRouting(params: {
   runtime._unsubscribeBackgroundProcessState =
     subscribeToBackgroundProcessState((scope) => {
       if (scope) {
+        const agentId =
+          scope.agentId === scope.conversationId ? null : scope.agentId;
         emitDeviceStatusIfOpen(runtime, {
-          agent_id: scope.agentId,
+          agent_id: agentId,
           conversation_id: scope.conversationId,
         });
-        // A conversation held only for its background work can go now.
         const conversationRuntime = getConversationRuntime(
           runtime,
-          scope.agentId,
+          agentId,
           scope.conversationId,
         );
         if (conversationRuntime) {
@@ -147,31 +121,27 @@ export function installProcessEventRouting(params: {
         }
         return;
       }
-      if (runtime.conversationRuntimes.size === 0) {
-        emitDeviceStatusIfOpen(runtime);
-        return;
-      }
-      for (const conversationRuntime of runtime.conversationRuntimes.values()) {
-        emitDeviceStatusIfOpen(runtime, {
-          agent_id: conversationRuntime.agentId,
-          conversation_id: conversationRuntime.conversationId,
-        });
-      }
+      emitDeviceStatusIfOpen(runtime);
     });
 
   setMessageQueueAdder((queuedMessage) => {
     if (!queuedMessage.agentId || !queuedMessage.conversationId) return;
+    const agentId =
+      queuedMessage.agentId === queuedMessage.conversationId
+        ? null
+        : queuedMessage.agentId;
+    const key = getConversationRuntimeKey(
+      agentId,
+      queuedMessage.conversationId,
+    );
     if (
-      isRuntimeTeleportPending(
-        runtime,
-        queuedMessage.agentId,
-        queuedMessage.conversationId,
-      )
+      isSidebandOnlyScope(runtime, key) ||
+      isRuntimeTeleportPending(runtime, agentId, queuedMessage.conversationId)
     )
       return;
     const targetRuntime = getOrCreateScopedRuntime(
       runtime,
-      queuedMessage.agentId,
+      agentId,
       queuedMessage.conversationId,
     );
     if (!targetRuntime?.queueRuntime) return;
@@ -183,7 +153,7 @@ export function installProcessEventRouting(params: {
       content: queuedMessage.content,
       actingUserId: queuedMessage.actingUserId,
       clientMessageIds: queuedMessage.clientMessageIds,
-      agentId: queuedMessage.agentId ?? targetRuntime.agentId ?? undefined,
+      agentId: agentId ?? undefined,
       conversationId:
         queuedMessage.conversationId ?? targetRuntime.conversationId,
     } as Omit<
@@ -193,9 +163,6 @@ export function installProcessEventRouting(params: {
     scheduleQueuePump(targetRuntime, processTransport, opts, processQueuedTurn);
   });
 
-  // One disk watcher per sandbox. Alert only the most recently active
-  // conversation so idle agents don't all wake to free space at once; the
-  // rest see the between-turns reminder on their next turn.
   runtime._stopDiskSpaceWatch?.();
   runtime._stopDiskSpaceWatch = watchSandboxDiskSpace(
     getCurrentWorkingDirectory,
@@ -217,14 +184,17 @@ export function deliverSandboxDiskAlert(
   );
 }
 
-/** A running turn counts as now; otherwise the last model response time. */
 function getMostRecentlyActiveConversation(
   runtime: ListenerRuntime,
 ): ConversationRuntime | null {
   let latest: ConversationRuntime | null = null;
   let latestAt = -1;
   for (const conversationRuntime of runtime.conversationRuntimes.values()) {
-    if (!conversationRuntime.agentId) continue;
+    if (
+      !conversationRuntime.agentId ||
+      isSidebandOnlyScope(runtime, conversationRuntime.key)
+    )
+      continue;
     const activeAt = conversationRuntime.isProcessing
       ? Number.POSITIVE_INFINITY
       : (conversationRuntime.contextTracker.contextTokensHistory.at(-1)

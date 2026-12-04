@@ -1,95 +1,23 @@
-import {
-  retireMcpOriginatorTokenOnTerminal,
-  retireMcpOriginatorTokensOnOriginSwap,
-} from "@/agent/mcp-originator-tokens";
+import type { AgentState } from "@letta-ai/letta-client/resources/agents/agents";
 import type { createBuffers } from "@/cli/helpers/accumulator";
-import { rebindTurnToolContextMcpOriginator } from "@/tools/execution-context-mcp-originator";
+import { titleUntitledConversation } from "./conversation-title";
 import { createInterruptedTurnStore } from "./interrupted-turn-record";
-import { getEffectiveMcpOriginatorId } from "./mcp-originator-scope";
-import type {
-  RecoveryAuthorityStore,
-  RecoveryEvidenceWriter,
-} from "./recovery-evidence";
+import type { RecoveryAuthorityStore } from "./recovery-evidence";
 import {
   claimPendingTeleportAtBoundary,
   finishClaimedTeleport,
 } from "./teleport";
 import type { ListenerTransport } from "./transport";
 import type { TurnCorrelation } from "./turn-correlation";
-import {
-  checkpointTurnInputOwnership,
-  type createTurnDurabilityOwnership,
-} from "./turn-durability-ownership";
+import type { createTurnDurabilityOwnership } from "./turn-durability-ownership";
 import type { TurnLease } from "./turn-lifecycle";
 import { buildTurnUsage, finishListenerTurn } from "./turn-terminal";
-import type { ConversationRuntime, IncomingMessage } from "./types";
+import type { ConversationRuntime } from "./types";
 
-type OriginCarrying = Pick<
-  IncomingMessage,
-  "mcpOriginatorSuperRunId" | "mcpOriginatorTokenPresent"
->;
-
-/**
- * Apply an origin swap when a parked turn consumes a queued turn from
- * another super run (or an unattributed one): retire both runs' held
- * originator tokens, then rebind the continuation's live (park-frozen) tool
- * context to the consumed turn's origin. The rebind is what makes the swap
- * a stable boundary — without it a late redelivery repopulating the parked
- * run's deleted key would be picked up by the very next tool call, since
- * per-call token lookups read the frozen context (evil-shub r4300657672).
- */
-export function applyTurnOriginSwap(
-  parkedInput: OriginCarrying,
-  consumedTurn: OriginCarrying,
-  turnToolContextId: string | null,
-): void {
-  retireMcpOriginatorTokensOnOriginSwap(
-    parkedInput.mcpOriginatorSuperRunId,
-    consumedTurn.mcpOriginatorSuperRunId,
-  );
-  rebindTurnToolContextMcpOriginator(
-    turnToolContextId,
-    getEffectiveMcpOriginatorId(consumedTurn),
-  );
-}
-
-/**
- * Build the queued-continuation hooks for a parked turn. Recovery inputs
- * contain only approval results, so they never append queued messages.
- * Consumed inputs are origin-swapped and checkpointed before continuation.
- */
-export function createQueuedTurnConsumer(params: {
-  parkedInput: IncomingMessage;
-  turnToolContextId: string | null;
-  runtime: ConversationRuntime;
-  ownership: ReturnType<typeof createTurnDurabilityOwnership>;
-  interruptedRevisionRef: { current: string | undefined };
-  recoveryLineageId?: string;
-  recoveryEvidenceWriter?: RecoveryEvidenceWriter;
-}) {
-  return {
-    allowQueuedContinuation: params.parkedInput.messages.some(
-      (message) => "content" in message,
-    ),
-    onConsumeQueuedTurn: async (queuedTurn: IncomingMessage) => {
-      applyTurnOriginSwap(
-        params.parkedInput,
-        queuedTurn,
-        params.turnToolContextId,
-      );
-      params.ownership.recordInput(queuedTurn);
-      params.interruptedRevisionRef.current =
-        await checkpointTurnInputOwnership(
-          params.runtime,
-          params.ownership,
-          params.interruptedRevisionRef.current,
-          queuedTurn.actingUserId,
-          params.recoveryLineageId,
-          params.recoveryEvidenceWriter,
-        );
-    },
-  };
-}
+export {
+  applyTurnOriginSwap,
+  createQueuedTurnConsumer,
+} from "./turn-durability-ownership";
 
 export function createTurnFinalizer(params: {
   runtime: ConversationRuntime;
@@ -100,17 +28,13 @@ export function createTurnFinalizer(params: {
   buffers: ReturnType<typeof createBuffers>;
   agentId: string | null;
   conversationId: string;
+  getCachedAgent?: () => AgentState | null;
   terminalCommitGuard?: () => boolean;
   interruptedRevisionRef?: { current: string | undefined };
-  /** Recovery keeps execution evidence until its remote claim completion is ACKed. */
   deferInterruptedCleanup?: boolean;
   recoveryLineageId?: string;
   recoveryTerminalRevision?: string;
   recoveryAuthorityStore?: RecoveryAuthorityStore;
-  /**
-   * Super run owning this turn, when the relay delivered one. Its held MCP
-   * originator token is dropped the moment the turn reaches a terminal state.
-   */
   mcpOriginatorSuperRunId?: string;
 }) {
   const recoveryLineageId = params.recoveryLineageId;
@@ -134,6 +58,7 @@ export function createTurnFinalizer(params: {
         ...options,
         socket: options.socket ?? params.socket,
         turnId: params.ownership.terminalTurnId,
+        mcpOriginatorSuperRunId: params.mcpOriginatorSuperRunId,
         terminalConsumerIds: params.ownership.terminalConsumerIds,
         durableInputIdentities: params.ownership.durableInputIdentities,
         expectedInterruptedRevision:
@@ -172,7 +97,8 @@ export function createTurnFinalizer(params: {
           ? {
               errorNotice: {
                 ...options.errorNotice,
-                clientMessageIds: params.turnCorrelation.clientMessageIds,
+                clientMessageIds:
+                  params.turnCorrelation.resolveClientMessageIds(),
               },
             }
           : {}),
@@ -181,10 +107,18 @@ export function createTurnFinalizer(params: {
           : {}),
       }),
     );
-    // Terminal run states (success/error/cancel) retire the run's held MCP
-    // originator token. Rejected/duplicate commits leave the store alone.
-    if (transition.finished && params.mcpOriginatorSuperRunId) {
-      retireMcpOriginatorTokenOnTerminal(params.mcpOriginatorSuperRunId);
+    if (
+      transition.finished &&
+      transition.previousKind === "active" &&
+      options.stopReason === "end_turn" &&
+      !options.teleportHandoff
+    ) {
+      void titleUntitledConversation(
+        params.conversationId,
+        params.ownership.actingUserId,
+        params.agentId,
+        params.getCachedAgent?.(),
+      );
     }
     return transition;
   };
@@ -237,7 +171,6 @@ export function createTurnFinalizer(params: {
   return {
     finishIfInterrupted,
     finishTurn,
-    /** Commit a teleport already claimed by the caller without claiming it twice. */
     finishClaimedTurn: commitTurn,
     noteFinalization,
     get finalized() {

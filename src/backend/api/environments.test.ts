@@ -1,341 +1,189 @@
-import { describe, expect, test } from "bun:test";
-import type {
-  EnvironmentConnection,
-  listEnvironments,
-} from "@/backend/api/environments";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { settingsManager } from "@/settings-manager";
 import {
+  CloudSandboxAccessDeniedError,
+  ComputerResolutionError,
   createAgentSandbox,
-  getTeleportStatus,
-  resolveDesktopEnvironmentConnectionId,
-  resolveEnvironmentConnectionId,
-  teleportToEnvironment,
-} from "@/backend/api/environments";
-import type { apiRequest } from "@/backend/api/request";
+  resolveAgentSandboxConnectionId,
+  WorkerSandboxExpiredError,
+} from "./environments";
 
-test("reads the scoped teleport receipt without starting a handoff", async () => {
-  const calls: unknown[][] = [];
-  const request = (async (...args: unknown[]) => {
-    calls.push(args);
-    return { status: "completed" };
-  }) as typeof apiRequest;
-  expect(
-    (await getTeleportStatus("agent/1", "conv/1", "teleport/1", request))
-      .status,
-  ).toBe("completed");
-  expect(calls[0]?.slice(0, 2)).toEqual([
-    "GET",
-    "/v1/environments/runtimes/agent%2F1/conv%2F1/teleports/teleport%2F1",
-  ]);
-  expect(calls[0]?.[3]).toMatchObject({ signal: expect.any(AbortSignal) });
+beforeEach(async () => {
+  await settingsManager.reset();
+  await settingsManager.initialize();
+});
+afterEach(() => mock.restore());
+
+test.each([
+  [
+    "errorCode",
+    "SANDBOX_SIZE_CHOICE_DISABLED",
+    "Selecting sandbox size is not supported on this org.",
+  ],
+  ["errorCode", "CLOUD_SANDBOX_DISABLED", "Cloud computers are disabled."],
+  ["code", "CLOUD_SANDBOX_NOT_INCLUDED", "Cloud computers are not included."],
+])(
+  "cloud sandbox creation surfaces a policy denial (%s: %s)",
+  async (field, code, message) => {
+    spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ [field]: code, message }, { status: 403 }),
+    );
+
+    await expect(
+      resolveAgentSandboxConnectionId("agent-test"),
+    ).rejects.toMatchObject({
+      constructor: CloudSandboxAccessDeniedError,
+      code,
+      message,
+    });
+  },
+);
+
+test.each([
+  [403, "FORBIDDEN"],
+  [500, "CLOUD_SANDBOX_DISABLED"],
+])(
+  "cloud sandbox creation reports HTTP %i with code %s as a resolution failure",
+  async (status, errorCode) => {
+    spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ errorCode, message: "Request failed" }, { status }),
+    );
+
+    await expect(
+      resolveAgentSandboxConnectionId("agent-test"),
+    ).rejects.toMatchObject({
+      constructor: ComputerResolutionError,
+      code: "cloud_sandbox_create_failed",
+      httpStatus: status,
+    });
+  },
+);
+
+test("cloud sandbox creation retains the status of a mapped API error", async () => {
+  spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(
+      { error: "Cloud sandboxes are only available for pro or enterprise" },
+      { status: 403 },
+    ),
+  );
+
+  await expect(
+    resolveAgentSandboxConnectionId("agent-test"),
+  ).rejects.toMatchObject({
+    code: "cloud_sandbox_create_failed",
+    httpStatus: 403,
+    cause: expect.objectContaining({ message: "PLAN_UPGRADE_REQUIRED" }),
+  });
 });
 
-function environment(
-  overrides: Partial<EnvironmentConnection> = {},
-): EnvironmentConnection {
-  const now = Date.now();
-  return {
-    id: "env-1",
-    connectionId: "conn-1",
-    deviceId: "device-1",
-    connectionName: "Environment",
-    organizationId: "org-1",
-    podId: "pod-1",
-    connectedAt: now,
-    lastHeartbeat: now,
-    lastSeenAt: now,
-    firstSeenAt: now,
-    ...overrides,
+test("cloud sandbox online timeout retains the last poll HTTP error after an offline response", async () => {
+  const startedAt = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(startedAt);
+  spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(
+      Response.json({ deviceId: "device-test", connectionName: "worker" }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        deviceId: "device-test",
+        connectionName: "worker",
+        connectionId: null,
+      }),
+    )
+    .mockImplementation(
+      Object.assign(
+        async () => {
+          clock.mockReturnValue(startedAt + 100);
+          return Response.json({ detail: "Not found" }, { status: 404 });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    );
+
+  await expect(
+    resolveAgentSandboxConnectionId("agent-test", {
+      timeoutMs: 100,
+      pollIntervalMs: 1,
+    }),
+  ).rejects.toMatchObject({
+    code: "cloud_sandbox_online_timeout",
+    httpStatus: 404,
+    cause: expect.objectContaining({ status: 404 }),
+  });
+});
+
+test("cloud sandbox creation retries a transient 520 with the same payload", async () => {
+  const sandbox = {
+    sandboxId: "sandbox-test",
+    deviceId: "device-test",
+    connectionName: "worker",
+    resumed: true,
   };
-}
+  const fetchMock = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response("upstream error", { status: 520 }))
+    .mockResolvedValueOnce(Response.json(sandbox));
+  const retryDelay = mock(async (_ms: number) => {});
 
-describe("Computer environment resolution", () => {
-  function listConnections(
-    connections: EnvironmentConnection[],
-  ): typeof listEnvironments {
-    return async (options) => {
-      expect(options).toEqual({ limit: 100 });
-      return { connections, hasNextPage: false };
-    };
+  await expect(
+    createAgentSandbox("agent-test", {
+      conversationId: "conversation-test",
+      sandboxSize: "large",
+      retryDelay,
+    }),
+  ).resolves.toEqual(sandbox);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fetchMock.mock.calls.map(([, init]) => init?.body)).toEqual([
+    JSON.stringify({
+      conversationId: "conversation-test",
+      sandboxSize: "large",
+    }),
+    JSON.stringify({
+      conversationId: "conversation-test",
+      sandboxSize: "large",
+    }),
+  ]);
+  expect(retryDelay.mock.calls).toEqual([[1000]]);
+});
+
+test("cloud sandbox creation surfaces the HTTP status after exhausting retries", async () => {
+  const fetchMock = spyOn(globalThis, "fetch");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    fetchMock.mockResolvedValueOnce(
+      new Response("upstream error", { status: 520 }),
+    );
   }
+  const retryDelay = mock(async (_ms: number) => {});
 
-  test.each(["device-1", " Environment "])(
-    "selects the freshest online listener for %s on one device",
-    async (selector) => {
-      const now = Date.now();
-      const heartbeat = environment({
-        lastHeartbeat: now - 1_000,
-        lastSeenAt: now - 10_000,
-      });
-      const seen = environment({
-        id: "env-2",
-        connectionId: "conn-2",
-        lastHeartbeat: now - 5_000,
-        lastSeenAt: now,
-      });
-      const offline = environment({
-        id: "env-3",
-        connectionId: "conn-3",
-        lastHeartbeat: now - 180_000,
-        lastSeenAt: now + 1_000,
-      });
-      for (const connections of [
-        [heartbeat, seen, offline],
-        [offline, seen, heartbeat],
-      ]) {
-        expect(
-          await resolveEnvironmentConnectionId(
-            selector,
-            listConnections(connections),
-          ),
-        ).toEqual({ connectionId: "conn-2", environment: seen });
-      }
-      seen.lastSeenAt = now - 20_000;
-      expect(
-        await resolveEnvironmentConnectionId(
-          selector,
-          listConnections([seen, heartbeat]),
-        ),
-      ).toEqual({ connectionId: "conn-1", environment: heartbeat });
-    },
-  );
-
-  test("rejects a shared name across distinct online devices", async () => {
-    const list = listConnections([
-      environment(),
-      environment({
-        id: "env-2",
-        connectionId: "conn-2",
-        deviceId: "device-2",
-      }),
-    ]);
-    await expect(
-      resolveEnvironmentConnectionId("Environment", list),
-    ).rejects.toThrow('Computer "Environment" is ambiguous');
+  await expect(
+    resolveAgentSandboxConnectionId("agent-test", { retryDelay }),
+  ).rejects.toMatchObject({
+    constructor: ComputerResolutionError,
+    code: "cloud_sandbox_create_failed",
+    httpStatus: 520,
   });
-
-  test.each(["conn-1", "env-1"])(
-    "pins explicit listener selector %s even with a fresher sibling",
-    async (selector) => {
-      const pinned = environment({
-        lastHeartbeat: Date.now() - 10_000,
-        lastSeenAt: 0,
-      });
-      const list = listConnections([
-        pinned,
-        environment({ id: "env-2", connectionId: "conn-2" }),
-      ]);
-      expect(await resolveEnvironmentConnectionId(selector, list)).toEqual({
-        connectionId: "conn-1",
-        environment: pinned,
-      });
-      pinned.lastHeartbeat = Date.now() - 180_000;
-      await expect(
-        resolveEnvironmentConnectionId(selector, list),
-      ).rejects.toThrow("is offline");
-    },
-  );
-
-  test("rejects offline devices even with a recent lastSeenAt", async () => {
-    const list = listConnections([
-      environment({ lastHeartbeat: Date.now() - 180_000 }),
-      environment({ id: "env-2", connectionId: null, lastHeartbeat: null }),
-    ]);
-    await expect(
-      resolveEnvironmentConnectionId("device-1", list),
-    ).rejects.toThrow("is offline");
-  });
-
-  test("preserves missing and empty selector errors", async () => {
-    await expect(
-      resolveEnvironmentConnectionId("missing", listConnections([])),
-    ).rejects.toThrow("not found");
-    await expect(
-      resolveEnvironmentConnectionId("  ", async () => {
-        throw new Error("must not list for an empty selector");
-      }),
-    ).rejects.toThrow("Computer selector must not be empty");
-  });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(retryDelay.mock.calls).toEqual([[1000], [2000]]);
 });
 
-describe("Cloud sandbox environment resolution", () => {
-  test("sends conversationId in the create request body", async () => {
-    const calls: Array<{
-      method: string;
-      path: string;
-      body?: Record<string, unknown>;
-    }> = [];
-    const request = (async (
-      method: string,
-      path: string,
-      body?: Record<string, unknown>,
-    ) => {
-      calls.push({ method, path, body });
-      return {
-        sandboxId: "sandbox-1",
-        deviceId: "device-1",
-        connectionName: "Cloud",
-      };
-    }) as typeof apiRequest;
-
-    await createAgentSandbox("agent-1", { conversationId: "conv-1" }, request);
-
-    expect(calls).toEqual([
-      {
-        method: "POST",
-        path: "/v1/agents/agent-1/sandboxes",
-        body: { conversationId: "conv-1" },
-      },
-    ]);
-  });
-
-  test("keeps the virtual default conversation agent-scoped", async () => {
-    const bodies: Array<Record<string, unknown> | undefined> = [];
-    const request = (async (
-      _method: string,
-      _path: string,
-      body?: Record<string, unknown>,
-    ) => {
-      bodies.push(body);
-      return {
-        sandboxId: "sandbox-1",
-        deviceId: "device-1",
-        connectionName: "Cloud",
-      };
-    }) as typeof apiRequest;
-
-    await createAgentSandbox("agent-1", { conversationId: "default" }, request);
-
-    expect(bodies).toEqual([{}]);
-  });
-});
-
-describe("Desktop environment resolution", () => {
-  test("resolves the one online Desktop listener to its Cloud lease", async () => {
-    const list = (async (options) => {
-      expect(options).toEqual({ limit: 100, onlineOnly: true });
-      return {
-        connections: [
-          environment({
-            connectionId: "conn-desktop",
-            listenerInstanceId: "desktop-direct-cloud:install-1",
-            connectionName: "Caren's Mac",
-          }),
-          environment({
-            id: "env-server",
-            connectionId: "conn-server",
-            listenerInstanceId: "desktop-primary:install-1",
-          }),
-        ],
-        hasNextPage: false,
-      };
-    }) as typeof listEnvironments;
-
-    const result = await resolveDesktopEnvironmentConnectionId(list);
-
-    expect(result.connectionId).toBe("conn-desktop");
-    expect(result.environment.connectionName).toBe("Caren's Mac");
-  });
-
-  test("requires the Desktop computer to be online", async () => {
-    const list = (async () => ({
-      connections: [
-        environment({
-          connectionId: null,
-          listenerInstanceId: "desktop-direct-cloud:install-1",
-          lastHeartbeat: null,
-        }),
-      ],
-      hasNextPage: false,
-    })) as typeof listEnvironments;
-
-    await expect(resolveDesktopEnvironmentConnectionId(list)).rejects.toThrow(
-      "No Desktop Local computer is online",
+test.each([403, 410, 500, 524])(
+  "cloud sandbox creation does not retry HTTP %i",
+  async (status) => {
+    const fetchMock = spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("request failed", { status }),
     );
-  });
+    const result = resolveAgentSandboxConnectionId("agent-test", {
+      resumeOnly: true,
+      retryDelay: async () => {},
+    });
 
-  test("requires an explicit target when several Desktops are online", async () => {
-    const list = (async () => ({
-      connections: [
-        environment({
-          connectionId: "conn-desktop-1",
-          listenerInstanceId: "desktop-direct-cloud:install-1",
-          connectionName: "MacBook",
-        }),
-        environment({
-          id: "env-2",
-          connectionId: "conn-desktop-2",
-          listenerInstanceId: "desktop-direct-cloud:install-2",
-          connectionName: "Mac Mini",
-        }),
-      ],
-      hasNextPage: false,
-    })) as typeof listEnvironments;
-
-    await expect(resolveDesktopEnvironmentConnectionId(list)).rejects.toThrow(
-      "Multiple Desktop computers are online",
-    );
-  });
-
-  test("resolves the account-scoped direct primary without a Remote Access sibling", async () => {
-    const list = (async () => ({
-      connections: [
-        environment({
-          deviceId: "desktop:installation:user-1",
-          listenerInstanceId: "desktop-primary:installation",
-          connectionId: "conn-primary",
-        }),
-      ],
-      hasNextPage: false,
-    })) as typeof listEnvironments;
-    expect(
-      (await resolveDesktopEnvironmentConnectionId(list)).connectionId,
-    ).toBe("conn-primary");
-  });
-});
-
-describe("teleportToEnvironment", () => {
-  test("POSTs to the teleport endpoint with targetConnectionId and idempotencyKey", async () => {
-    const calls: Array<{
-      method: string;
-      path: string;
-      body?: Record<string, unknown>;
-    }> = [];
-    const request = (async (
-      method: string,
-      path: string,
-      body?: Record<string, unknown>,
-    ): Promise<unknown> => {
-      calls.push({ method, path, body });
-      return {
-        id: "teleport-1",
-        agentId: "agent-1",
-        conversationId: "conv-1",
-        sourceConnectionId: "conn-source",
-        targetConnectionId: "conn-target",
-        targetDeviceId: "device-target",
-        targetConnectionName: "Target",
-        status: "waiting_for_source",
-        error: null,
-        createdAt: 1,
-        updatedAt: 1,
-      };
-    }) as typeof apiRequest;
-
-    const result = await teleportToEnvironment(
-      "agent-1",
-      "conv-1",
-      "conn-target",
-      request,
-    );
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.method).toBe("POST");
-    expect(calls[0]?.path).toBe(
-      "/v1/environments/runtimes/agent-1/conv-1/teleport",
-    );
-    expect(calls[0]?.body?.targetConnectionId).toBe("conn-target");
-    expect(calls[0]?.body?.idempotencyKey).toEqual(expect.any(String));
-    expect(result.status).toBe("waiting_for_source");
-    expect(result.targetConnectionId).toBe("conn-target");
-  });
-});
+    if (status === 410) {
+      await expect(result).rejects.toBeInstanceOf(WorkerSandboxExpiredError);
+    } else {
+      await expect(result).rejects.toMatchObject({
+        code: "cloud_sandbox_create_failed",
+        httpStatus: status,
+      });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  },
+);

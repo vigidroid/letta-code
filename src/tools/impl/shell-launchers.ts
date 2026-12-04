@@ -1,6 +1,8 @@
-import { lstatSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { lstat, stat } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { resolveExecutableSearch } from "@/utils/package-manager-spawn";
 import { getPreferredUnixShell } from "@/utils/shell-context";
+import { singleFlight, waitWithSignal } from "@/utils/single-flight";
 
 const SEP = "\u0000";
 type ShellLaunchOptions = {
@@ -14,9 +16,6 @@ export const STRICT_SHELL_ENV_VAR = "LETTA_BASH_STRICT";
 export const STRICT_SHELL_PRELUDE = "set -euo pipefail";
 export const POWERSHELL_UTF8_OUTPUT_PREFIX =
   "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
-// `$LASTEXITCODE` remains stale after PowerShell statements. Only propagate it
-// when the parsed final operation is a command that resolves to an application.
-// Language expressions and PowerShell scripts use PowerShell's ERROR semantics.
 export const POWERSHELL_EXIT_CODE_SUFFIX =
   "\n$__lettaCommandSucceeded = $?; " +
   "if ($__lettaCommandSucceeded) { exit 0 }; " +
@@ -31,6 +30,7 @@ const POWERSHELL_ENV_ALIASES = [
   "LETTA_MEMORY_DIR",
   "AGENT_ID",
   "LETTA_AGENT_ID",
+  "AGENT_NAME",
   "LETTA_PARENT_AGENT_ID",
   "CONVERSATION_ID",
   "LETTA_CONVERSATION_ID",
@@ -148,8 +148,6 @@ function windowsLaunchers(
     preserveExitCode,
   );
 
-  // Match Codex's PowerShell order: prefer PowerShell Core (`pwsh`) when
-  // available, then fall back to Windows PowerShell.
   pushUnique(launchers, seen, [
     "pwsh",
     "-NoProfile",
@@ -175,7 +173,6 @@ function windowsLaunchers(
     powerShellCommand,
   ]);
 
-  // Fall back to cmd.exe if PowerShell fails.
   pushUnique(launchers, seen, ["cmd.exe", "/d", "/s", "/c", trimmed]);
 
   return launchers;
@@ -207,59 +204,97 @@ function hasFileExtension(executable: string): boolean {
   return /\.[^.]+$/.test(basename);
 }
 
-function shellCandidateExists(candidate: string): boolean {
+async function shellCandidateExists(candidate: string): Promise<boolean> {
   try {
-    // MSIX app execution aliases are reparse points: stat/exists can fail
-    // even though Windows can launch them. Inspect the entry itself.
-    lstatSync(candidate);
+    await lstat(candidate);
     return true;
   } catch {
     return false;
   }
 }
 
-function resolveExecutablePath(
-  executable: string,
-  env: NodeJS.ProcessEnv,
-): string | null {
-  if (isAbsolute(executable) || hasPathSeparator(executable)) {
-    return shellCandidateExists(executable) ? executable : null;
-  }
+const cachedShellNames = new Map<string, { stamp: string; name?: string }>();
+const pendingShellPaths = new Map<string, Promise<string | null>>();
 
-  const pathDelimiter = process.platform === "win32" ? ";" : delimiter;
-  const pathEntries = pathEnvValue(env).split(pathDelimiter).filter(Boolean);
-  const executableNames = [executable];
-  if (process.platform === "win32" && !hasFileExtension(executable)) {
-    for (const extension of pathExtValue(env).split(";").filter(Boolean)) {
-      executableNames.push(`${executable}${extension}`);
+async function findWindowsShell(
+  executable: string,
+  directories: string[],
+  extensions: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  if (isAbsolute(executable) || hasPathSeparator(executable)) {
+    return (await shellCandidateExists(executable)) ? executable : null;
+  }
+  const names = [executable];
+  if (!hasFileExtension(executable)) {
+    for (const extension of extensions.split(";").filter(Boolean)) {
+      names.push(executable + extension);
     }
   }
-
-  for (const entry of pathEntries) {
-    for (const name of executableNames) {
-      const candidate = join(entry, name);
-      if (shellCandidateExists(candidate)) {
-        return candidate;
+  for (const dir of directories) {
+    if (!dir) continue;
+    signal.throwIfAborted();
+    const key = JSON.stringify([resolve(dir), names]);
+    const info = await stat(dir, { bigint: true }).catch(() => null);
+    const stamp =
+      info &&
+      [info.dev, info.ino, info.mode, info.mtimeNs, info.ctimeNs].join(":");
+    const cached = cachedShellNames.get(key);
+    if (stamp && cached?.stamp === stamp) {
+      if (cached.name) return join(dir, cached.name);
+      continue;
+    }
+    let match: string | undefined;
+    for (const name of names) {
+      signal.throwIfAborted();
+      if (await shellCandidateExists(join(dir, name))) {
+        match = name;
+        break;
       }
     }
+    if (stamp) {
+      if (cachedShellNames.size >= 128) {
+        const oldest = cachedShellNames.keys().next().value;
+        if (oldest !== undefined) cachedShellNames.delete(oldest);
+      }
+      cachedShellNames.set(key, { stamp, name: match });
+    }
+    if (match) return join(dir, match);
   }
-
   return null;
 }
 
-export function selectAvailableShellLauncher(
+export async function selectAvailableShellLauncher(
   launchers: string[][],
   env: NodeJS.ProcessEnv = process.env,
-): string[] | undefined {
-  if (process.platform !== "win32") {
-    return launchers[0];
-  }
+  platform = process.platform,
+): Promise<string[] | undefined> {
+  if (platform !== "win32") return launchers[0];
 
+  const cwd = process.cwd();
+  const searchPath = pathEnvValue(env);
+  const extensions = pathExtValue(env);
+  const { directories } = resolveExecutableSearch(
+    { PATH: searchPath },
+    cwd,
+    platform,
+  );
   for (const launcher of launchers) {
     const executable = launcher[0];
     if (!executable) continue;
 
-    const resolvedExecutable = resolveExecutablePath(executable, env);
+    const key = JSON.stringify([executable, searchPath, extensions, cwd]);
+    const resolvedExecutable = await singleFlight(
+      pendingShellPaths,
+      key,
+      () => {
+        const signal = AbortSignal.timeout(2000);
+        return waitWithSignal(
+          findWindowsShell(executable, directories, extensions, signal),
+          signal,
+        );
+      },
+    );
     if (resolvedExecutable) {
       return [resolvedExecutable, ...launcher.slice(1)];
     }
@@ -274,9 +309,6 @@ function unixLaunchers(command: string, login: boolean): string[][] {
   const launchers: string[][] = [];
   const seen = new Set<string>();
 
-  // The preferred shell comes first: /bin/zsh on macOS (bash 3.2's HEREDOC
-  // parsing bug with odd numbers of apostrophes), otherwise $SHELL or
-  // /bin/bash. Session context names this same shell to the model.
   const preferredShell = getPreferredUnixShell(process.env, process.platform);
   pushUnique(launchers, seen, [
     preferredShell,
@@ -284,8 +316,6 @@ function unixLaunchers(command: string, login: boolean): string[][] {
     trimmed,
   ]);
 
-  // Try user's preferred shell from $SHELL environment variable
-  // Use login semantics only when explicitly requested.
   const envShell = process.env.SHELL?.trim();
   if (envShell) {
     pushUnique(launchers, seen, [
@@ -295,13 +325,11 @@ function unixLaunchers(command: string, login: boolean): string[][] {
     ]);
   }
 
-  // Fallback defaults - prefer simple "bash" PATH lookup first (like original code),
-  // then absolute paths.
   const defaults: string[][] =
     process.platform === "darwin"
       ? [
           ["/bin/zsh", shellCommandFlag("/bin/zsh", login), trimmed],
-          ["bash", shellCommandFlag("bash", login), trimmed], // PATH lookup, like original
+          ["bash", shellCommandFlag("bash", login), trimmed],
           ["/bin/bash", shellCommandFlag("/bin/bash", login), trimmed],
           ["/usr/bin/bash", shellCommandFlag("/usr/bin/bash", login), trimmed],
           ["/bin/sh", shellCommandFlag("/bin/sh", login), trimmed],

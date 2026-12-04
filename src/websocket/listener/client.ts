@@ -1,8 +1,3 @@
-/**
- * WebSocket client for listen mode
- * Connects to Letta Cloud and receives messages to execute locally
- */
-
 import type WebSocket from "ws";
 import {
   clearPendingApprovalBatchIds,
@@ -36,6 +31,7 @@ import {
   handleCreateAgentCommand,
   handleSkillCommand,
 } from "./commands/skills-agents";
+import { emitStateSync } from "./connection-state-sync";
 import {
   handleAbortMessageInput,
   handleApprovalResponseInput,
@@ -68,14 +64,13 @@ import { runDetachedListenerTask } from "./listener-task";
 import {
   buildDeviceStatus,
   buildLoopStatus,
-  buildQueueSnapshot,
   emitDeviceStatusUpdate,
   emitInterruptedStatusDelta,
   emitLoopStatusUpdate,
   emitRetryDelta,
-  emitStateSync,
 } from "./protocol-outbound";
 import { consumeQueuedTurn, scheduleQueuePump } from "./queue";
+import { buildQueueSnapshot } from "./queue-update-outbound";
 import {
   getApprovalToolCallDesyncErrorText,
   shouldAttemptPostStopApprovalRecovery,

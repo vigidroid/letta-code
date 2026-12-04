@@ -1,12 +1,8 @@
-import { execFile } from "node:child_process";
 import * as path from "node:path";
-import { promisify } from "node:util";
 import { getCurrentWorkingDirectory } from "@/runtime-context";
-import { ensureRipgrep } from "./ripgrep-manager.js";
+import { ensureRipgrep, execRipgrep } from "./ripgrep-manager.js";
 import { LIMITS, truncateByChars } from "./truncation.js";
 import { validateRequiredParams } from "./validation.js";
-
-const execFileAsync = promisify(execFile);
 
 function applyOffsetAndLimit<T>(
   items: T[],
@@ -17,7 +13,7 @@ function applyOffsetAndLimit<T>(
   if (limit > 0) {
     return sliced.slice(0, limit);
   }
-  return sliced; // 0 = unlimited
+  return sliced;
 }
 
 export interface GrepArgs {
@@ -63,7 +59,7 @@ export async function grep(args: GrepArgs): Promise<GrepResult> {
   } = args;
 
   const userCwd = getCurrentWorkingDirectory();
-  const rgPath = await ensureRipgrep(true);
+  const rgPath = await ensureRipgrep(true, { cwd: userCwd, signal });
   if (!rgPath) {
     throw new Error(
       "Grep failed: ripgrep (rg) is not available and could not be downloaded",
@@ -95,7 +91,7 @@ export async function grep(args: GrepArgs): Promise<GrepResult> {
   else rgArgs.push(userCwd);
 
   try {
-    const { stdout } = await execFileAsync(rgPath, rgArgs, {
+    const { stdout } = await execRipgrep(rgPath, rgArgs, {
       maxBuffer: 10 * 1024 * 1024,
       cwd: userCwd,
       signal,
@@ -110,7 +106,6 @@ export async function grep(args: GrepArgs): Promise<GrepResult> {
       const fileList = files.join("\n");
       const fullOutput = `Found ${totalCount} file${totalCount !== 1 ? "s" : ""}${fileCount < totalCount ? ` (showing ${fileCount})` : ""}\n${fileList}`;
 
-      // Apply character limit to prevent large file lists
       const { content: truncatedOutput } = truncateByChars(
         fullOutput,
         LIMITS.GREP_OUTPUT_CHARS,
@@ -159,7 +154,6 @@ export async function grep(args: GrepArgs): Promise<GrepResult> {
       const lines = applyOffsetAndLimit(allLines, offset, head_limit);
       const content = lines.join("\n");
 
-      // Apply character limit to content output
       const { content: truncatedOutput } = truncateByChars(
         content,
         LIMITS.GREP_OUTPUT_CHARS,

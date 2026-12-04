@@ -1,3 +1,7 @@
+import { parseListenerReadyMessage } from "./wire-json";
+
+export { parseListenerReadyMessage } from "./wire-json";
+
 import { WebSocket } from "ws";
 import { debugLog, isDebugEnabled } from "@/utils/debug";
 import { LISTENER_STREAM_OPEN_TIMEOUT_MS } from "./constants";
@@ -14,12 +18,6 @@ type TrackListenerError = (
 export interface ListenerPairIdentity {
   connectionGeneration: string;
   connectionAttempt: number;
-}
-
-export interface ListenerReadyMessage {
-  type: "listener_ready";
-  connection_generation: string;
-  connection_attempt: number;
 }
 
 type PairedSocketAcceptanceResult =
@@ -67,26 +65,6 @@ export function applyListenerPairIdentity(
   url.searchParams.set("connectionAttempt", String(identity.connectionAttempt));
 }
 
-export function parseListenerReadyMessage(
-  data: WebSocket.RawData,
-): ListenerReadyMessage | null {
-  try {
-    const parsed = JSON.parse(data.toString()) as Partial<ListenerReadyMessage>;
-    if (
-      parsed.type === "listener_ready" &&
-      typeof parsed.connection_generation === "string" &&
-      typeof parsed.connection_attempt === "number" &&
-      Number.isInteger(parsed.connection_attempt) &&
-      parsed.connection_attempt > 0
-    ) {
-      return parsed as ListenerReadyMessage;
-    }
-  } catch {
-    // Other frames belong to the normal listener message parser.
-  }
-  return null;
-}
-
 function terminateSocketIfOpenOrConnecting(socket: WebSocket | null): void {
   if (
     socket &&
@@ -122,7 +100,6 @@ export function shouldHandleControlSocketClose(
   );
 }
 
-// Reconnect chains still awaiting auth or backoff, before a socket is assigned.
 const reconnectsInFlight = new WeakSet<ListenerRuntime>();
 
 export function trackReconnectInFlight(
@@ -133,7 +110,6 @@ export function trackReconnectInFlight(
   return reconnect.finally(() => reconnectsInFlight.delete(runtime));
 }
 
-/** An orphaned control close must still reconnect when nothing else will. */
 export function shouldRecoverOrphanedControlClose(
   runtime: ListenerRuntime,
 ): boolean {
@@ -176,12 +152,6 @@ export function terminateControlAfterStreamClose(
   }
   runtime.streamTransport = null;
 
-  // The stream channel has no independent replay or reconnect path. Closing
-  // control tears down the paired session so its normal reconnect/bootstrap
-  // flow restores one coherent connection instead of silently losing frames.
-  // Keep the exact stream identity installed until control's close handler
-  // revokes this pair's generation; clearing it here would make that handler
-  // misclassify the ordinary recycle as stale and leave recovery claims live.
   terminateSocketIfOpenOrConnecting(runtime.socket);
 }
 
@@ -382,7 +352,6 @@ export async function preparePairedListenerTransport(params: {
 
 export type ListenerLifecycleLog = (message: string) => void;
 
-/** Lifecycle lines go to the session log even when debug output is off. */
 export function createListenerLifecycleLog(
   opts: Pick<StartListenerOptions, "onLog">,
 ): ListenerLifecycleLog {
@@ -397,7 +366,6 @@ export function createListenerLifecycleLog(
 
 const MAX_CLOSE_REASON_LENGTH = 120;
 
-/** Close code and (truncated) reason only; frame payloads are never logged. */
 export function formatListenerSocketClose(
   channel: "control" | "stream",
   code: number,

@@ -1,9 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
+import fs, {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ApprovalDecision } from "@/agent/approval-execution";
 import { clearPendingMessages } from "@/utils/message-queue-bridge";
 import {
   markListenerConnectionInitialized,
   openListenerConnection,
+  subscribeListenerConnection,
 } from "./connection";
 import { getOrCreateScopedRuntime } from "./conversation-runtime";
 import { createRuntime } from "./lifecycle";
@@ -20,11 +31,18 @@ import {
   isRuntimeTeleportPending,
 } from "./teleport";
 import type { LocalTransport } from "./transport";
+import {
+  createTurnFinishedStore,
+  defaultTurnFinishedDirectory,
+  encodeTurnFinishedScope,
+  TURN_FINISHED_REPLAY_TTL_MS,
+} from "./turn-finished-replay";
 import type {
   ConversationRuntime,
   IncomingMessage,
   StartListenerOptions,
 } from "./types";
+import { __listenerWarmupTestUtils } from "./warmup";
 
 class MockTransport implements LocalTransport {
   readonly kind = "local" as const;
@@ -45,8 +63,6 @@ const scope = {
   conversation_id: "conv-sync-teleport-fixture",
 } as const;
 
-// The source's yielded MessageChannel call: replay-unsafe, so sync recovery
-// classifies it as a stale denial with nothing waiting on a human.
 const sourceYieldedApproval = {
   toolCallId: "call-message-channel-1",
   toolName: "MessageChannel",
@@ -98,7 +114,6 @@ async function sync(
 ): Promise<void> {
   await replaySyncStateForRuntime(runtime.listener, transport as never, scope, {
     scheduleWarmupsAfterSync: () => {},
-    // The strongest ask an owner can make; the teleport gate must still win.
     recoverApprovals: true,
     resumeInterruptedTurn: true,
     forceDeviceStatus: true,
@@ -245,8 +260,6 @@ describe("sync replay on a teleport destination", () => {
     const processed: IncomingMessage[] = [];
     expectInboundTeleport(runtime, "teleport-1");
 
-    // Destination runtime_start replay, then the Slack gateway's own
-    // runtime_start replay a moment later: neither may start a turn.
     await sync(runtime, transport, processed);
     await sync(runtime, transport, processed);
     await Bun.sleep(5);
@@ -265,8 +278,6 @@ describe("sync replay on a teleport destination", () => {
       expect(frame.loop_status.status).toBe("WAITING_ON_INPUT");
     }
 
-    // Once the continuation has arrived (the router clears the expectation),
-    // a later sync may again resume an interrupted turn on its own.
     clearExpectedInboundTeleport(runtime);
     await sync(runtime, transport, processed);
     await waitFor(() => processed.length === 1);
@@ -293,4 +304,144 @@ describe("sync replay on a teleport destination", () => {
     await sync(runtime, transport, processed);
     await waitFor(() => processed.length === 1);
   });
+});
+
+test("concurrent addressed sync reads only its null-agent scope with no durable writes", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "listener-scoped-sync-"));
+  const oldConfig = process.env.LETTA_CONFIG_DIR;
+  process.env.LETTA_CONFIG_DIR = directory;
+  const target = { agent_id: null, conversation_id: "default" };
+  const id = "cloud-relay";
+  try {
+    const { runtime, transport } = connectRuntime();
+    const listener = runtime.listener;
+    for (let index = 0; index < 64; index++)
+      getOrCreateScopedRuntime(listener, "dormant", String(index));
+    subscribeListenerConnection(listener, id, target);
+    const scoped = getOrCreateScopedRuntime(listener, null, "default");
+    const forbidden = mock((): never => {
+      throw new Error("listener-wide visit during scoped sync");
+    });
+    listener.conversationRuntimes.values = forbidden;
+    listener.conversationRuntimes[Symbol.iterator] = forbidden;
+    listener.promotePreparedInputTerminals = forbidden;
+    const get = listener.conversationRuntimes.get.bind(
+      listener.conversationRuntimes,
+    );
+    listener.conversationRuntimes.get = (key) => {
+      if (key !== scoped.key) return forbidden();
+      return get(key);
+    };
+    listener.workingDirectoryByConversation.set(
+      scoped.key,
+      join(directory, "absent"),
+    );
+    const terminals = defaultTurnFinishedDirectory();
+    const other = ["dormant", "0"] as const;
+    const terminal = createTurnFinishedStore(terminals).put(...other, {
+      type: "turn_finished",
+      turn_id: "offline",
+      stop_reason: "end_turn",
+    });
+    const foreignPath = join(
+      terminals,
+      `${encodeTurnFinishedScope(...other)}.json`,
+    );
+    const dormantRecord = JSON.stringify({
+      agentId: other[0],
+      conversationId: other[1],
+      terminals: [
+        { ...terminal, createdAt: Date.now() - TURN_FINISHED_REPLAY_TTL_MS },
+      ],
+    });
+    writeFileSync(foreignPath, dormantRecord);
+    const terminalMtime = statSync(terminals, { bigint: true }).mtimeNs;
+    const before = readdirSync(directory);
+    const mtime = statSync(directory, { bigint: true }).mtimeNs;
+    let release!: () => void;
+    const pending = new Promise<void>((r) => {
+      release = r;
+    });
+    const recover = mock(async (owner: ConversationRuntime) => {
+      expect(owner).toBe(scoped);
+      await pending;
+      return recoverApprovalStateForSync(owner, target);
+    });
+    const read = () =>
+      replaySyncStateForRuntime(listener, transport as never, target, {
+        connectionId: id,
+        recoverApprovalStateForSync: recover,
+        forceDeviceStatus: true,
+        scheduleWarmupsAfterSync: () => {},
+      });
+    const listings = spyOn(fs, "readdirSync");
+    try {
+      const requests = Promise.all([read(), read()]);
+      expect(recover).toHaveBeenCalledTimes(1);
+      release();
+      await requests;
+      expect(listings.mock.calls.some(([path]) => path === terminals)).toBe(
+        false,
+      );
+    } finally {
+      listings.mockRestore();
+    }
+    const replies = transport.sent.map((s) => JSON.parse(s));
+    expect(
+      replies.filter((m) => m.type === "update_device_status"),
+    ).toHaveLength(2);
+    expect(
+      replies.every(
+        (m) =>
+          m.runtime.agent_id === null &&
+          m.runtime.conversation_id === "default",
+      ),
+    ).toBe(true);
+    expect(forbidden).not.toHaveBeenCalled();
+    expect(readFileSync(foreignPath, "utf8")).toBe(dormantRecord);
+    expect(statSync(terminals, { bigint: true }).mtimeNs).toBe(terminalMtime);
+    expect(readdirSync(directory)).toEqual(before);
+    expect(statSync(directory, { bigint: true }).mtimeNs).toBe(mtime);
+  } finally {
+    if (oldConfig === undefined) delete process.env.LETTA_CONFIG_DIR;
+    else process.env.LETTA_CONFIG_DIR = oldConfig;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("clean syncs prefetch agent metadata once and leave checkout and secret hydration to the turn", async () => {
+  const { runtime, transport } = connectRuntime();
+  const id = "cloud-relay";
+  subscribeListenerConnection(runtime.listener, id, scope);
+  const checkout = mock(async () => true);
+  const hydrate = mock(async () => {});
+  const metadata = { name: "agent", description: null, lastRunAt: null };
+  const pending = Promise.withResolvers<typeof metadata>();
+  const fetchMetadata = mock((_agentId: string) => pending.promise);
+  __listenerWarmupTestUtils.setWarmupDepsForTests({
+    ensureMemfsSyncedForAgent: checkout,
+    ensureSecretsHydratedForAgent: hydrate,
+    fetchListenerAgentMetadata: fetchMetadata,
+  });
+  try {
+    const sync = () =>
+      replaySyncStateForRuntime(runtime.listener, transport as never, scope, {
+        connectionId: id,
+        recoverApprovals: false,
+      });
+    await Promise.all([sync(), sync()]);
+    expect(transport.sent.map((frame) => JSON.parse(frame).type)).toContain(
+      "update_loop_status",
+    );
+    expect(checkout).not.toHaveBeenCalled();
+    expect(hydrate).not.toHaveBeenCalled();
+    expect(fetchMetadata.mock.calls).toEqual([[scope.agent_id]]);
+    pending.resolve(metadata);
+    expect(
+      await runtime.listener.agentMetadataByAgent.get(scope.agent_id),
+    ).toEqual(metadata);
+  } finally {
+    pending.resolve(metadata);
+    __listenerWarmupTestUtils.resetWarmupDepsForTests();
+  }
 });

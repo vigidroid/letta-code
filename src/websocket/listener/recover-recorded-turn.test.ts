@@ -313,13 +313,13 @@ test("a failed deferred retry rearms recorded recovery", async () => {
   const listener = createRuntime();
   listener.connectionId = "conn-retry";
   setActiveRuntime(listener);
-  let scans = 0;
+  let reads = 0;
   const store = {
     ...realStore,
-    list: () => {
-      scans += 1;
-      if (scans === 2) throw new Error("deferred scan failed");
-      return realStore.list();
+    read: (...args: Parameters<typeof realStore.read>) => {
+      reads += 1;
+      if (reads === 2) throw new Error("scoped read failed");
+      return realStore.read(...args);
     },
   };
   try {
@@ -339,10 +339,10 @@ test("a failed deferred retry rearms recorded recovery", async () => {
       canRecover: async () => false,
       retryDelayMs: 1,
     });
-    for (let attempt = 0; attempt < 100 && scans < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 100 && reads < 3; attempt += 1) {
       await Bun.sleep(2);
     }
-    expect(scans).toBeGreaterThanOrEqual(3);
+    expect(reads).toBeGreaterThanOrEqual(3);
   } finally {
     listener.intentionallyClosed = true;
     setActiveRuntime(null);
@@ -414,7 +414,6 @@ test("post-start claim loss never completes without a durable terminal", async (
     lostCallbacks[0]?.();
     lostCallbacks[0]?.();
     expect(terminalGuards[0]?.()).toBe(false);
-    // A successor must not begin until the detached predecessor has unwound.
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(starts).toBe(1);
     pendingTurns.shift()?.();
@@ -887,7 +886,7 @@ test("restart sends saved results with the same request identity, never an unrel
     durableInputIdentities: [{ domain: "input" as const, id: "scheduled-1" }],
     terminalConsumerIds: ["slack:agent-1"],
   };
-  let pendingId = "call-1";
+  const pendingByConversation = new Map([[record.conversationId, "call-1"]]);
   const deps = {
     store,
     backend: {
@@ -899,11 +898,14 @@ test("restart sends saved results with the same request identity, never an unrel
         },
       }),
     } as never,
-    resume: (async () => ({
-      pendingApprovals: [
-        { toolCallId: pendingId, toolName: "Bash", toolArgs: "{}" },
-      ],
-    })) as never,
+    resume: (async (_agent: unknown, conversationId: string) => {
+      const toolCallId = pendingByConversation.get(conversationId);
+      return {
+        pendingApprovals: toolCallId
+          ? [{ toolCallId, toolName: "Bash", toolArgs: "{}" }]
+          : [],
+      };
+    }) as never,
     canRecover: async () => true,
     acquireClaim: acquireTestClaim,
     processTurn: async (message: IncomingMessage) => {
@@ -912,7 +914,6 @@ test("restart sends saved results with the same request identity, never an unrel
     setCwd: () => {},
   };
   try {
-    // Empty disk on a fresh/prewarmed machine cannot authorize a turn.
     await recoverRecordedTurns(runtime, deps);
     expect(sent).toHaveLength(0);
     store.write(record);
@@ -927,19 +928,24 @@ test("restart sends saved results with the same request identity, never an unrel
     );
     expect(sent[0]?.terminalConsumerIds).toEqual(record.terminalConsumerIds);
     expect(store.read("agent-1", "conv-1")).not.toBeNull();
-    pendingId = "call-elsewhere";
+    pendingByConversation.set(record.conversationId, "call-elsewhere");
     await recoverRecordedTurns(runtime, deps);
     expect(sent).toHaveLength(1);
     expect(store.read("agent-1", "conv-1")).not.toBeNull();
-    pendingId = "call-1";
+    const unattributed = "conv-unattributed";
+    pendingByConversation.set(unattributed, "call-1");
     store.write({
       ...record,
-      conversationId: "conv-unattributed",
+      conversationId: unattributed,
       actingUserId: undefined,
     });
     await recoverRecordedTurns(runtime, deps);
-    expect(sent[1]?.actingUserId).toBeUndefined();
-    expect(sent[1]?.suppressActingUserFallback).toBe(true);
+    expect(sent).toHaveLength(2);
+    const recovered = sent.find(
+      (message) => message.conversationId === unattributed,
+    );
+    expect(recovered?.suppressActingUserFallback).toBe(true);
+    expect(recovered?.actingUserId).toBeUndefined();
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

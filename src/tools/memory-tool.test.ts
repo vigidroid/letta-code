@@ -7,7 +7,7 @@ import {
   test,
 } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getMemoryFilesystemRoot } from "@/agent/memory-filesystem";
 import { settingsManager } from "@/settings-manager";
@@ -111,9 +111,7 @@ describe("Memory tool", () => {
     );
     write(v2, "skills/demo/SKILL.md", "---\nname: demo\n---\n");
 
-    // Legacy layout: MemFS on but no root MEMORY.md.
     write(memoryDir(V1_AGENT), "system/persona.md", "legacy\n");
-    // MemFS off even though a v2 root exists on disk.
     write(memoryDir(MEMFS_OFF_AGENT), "MEMORY.md", "# Memory\n");
   });
 
@@ -130,7 +128,6 @@ describe("Memory tool", () => {
     expect(await toolNamesFor(V1_AGENT)).toEqual(["Read"]);
     expect(await toolNamesFor(MEMFS_OFF_AGENT)).toEqual(["Read"]);
 
-    // The gate is evaluated per turn, so a v1 -> v2 migration attaches it.
     write(memoryDir(V1_AGENT), "MEMORY.md", "# Memory\n");
     try {
       expect(await toolNamesFor(V1_AGENT)).toContain("Memory");
@@ -154,7 +151,6 @@ describe("Memory tool", () => {
     expect(text).toContain(
       '<file description="Committed last.">reference/new.md</file>',
     );
-    // Frontmatter-free child index falls back to its first prose paragraph.
     expect(text).toContain(
       '<directory description="Area summary paragraph.">reference/area</directory>',
     );
@@ -185,6 +181,26 @@ describe("Memory tool", () => {
       `[Full file: ${join(memoryDir(V2_AGENT), "bulk", "long.md")}]`,
     );
   });
+
+  test.skipIf(process.platform === "win32")(
+    "nested index and description reads stay inside the memory checkout",
+    async () => {
+      const root = memoryDir(V2_AGENT);
+      const external = join(memoryDir(V1_AGENT), "private.md");
+      writeFileSync(
+        external,
+        "---\ndescription: private text\n---\nprivate text",
+      );
+      mkdirSync(join(root, "linked", "child"), { recursive: true });
+      symlinkSync(external, join(root, "linked", "child", "MEMORY.md"));
+      const listing = await callMemory("linked");
+      expect(listing.status).toBe("success");
+      expect(listing.text).not.toContain("private text");
+      const child = await callMemory("linked/child");
+      expect(child.status).toBe("error");
+      expect(child.text).not.toContain("private text");
+    },
+  );
 
   test("rejects root, skills, escapes, and suggests root-relative paths", async () => {
     write(

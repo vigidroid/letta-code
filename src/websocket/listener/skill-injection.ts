@@ -13,17 +13,15 @@ interface SkillInjectionContext {
   conversationId?: string | null;
 }
 
-/**
- * Append queued Skill tool content as a trailing user message.
- *
- * Ordering is preserved: existing messages stay in place and skill content,
- * when present, is appended at the end.
- */
 export function injectQueuedSkillContent(
   messages: Array<MessageCreate | ApprovalCreate>,
   context?: SkillInjectionContext,
 ): Array<MessageCreate | ApprovalCreate> {
-  const skillContents = consumeQueuedSkillContent();
+  const skillContents = consumeQueuedSkillContent(
+    context
+      ? { agentId: context.agentId, conversationId: context.conversationId }
+      : undefined,
+  );
   if (skillContents.length === 0) {
     return messages;
   }

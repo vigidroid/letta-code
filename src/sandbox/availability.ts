@@ -1,104 +1,90 @@
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { access } from "node:fs/promises";
+import { delimiter, join, resolve } from "node:path";
+import { createBoundedChildRunner } from "@/utils/bounded-child";
+import { singleFlight, waitWithSignal } from "@/utils/single-flight";
 import type { SandboxBackend } from "./policy.js";
 import { SANDBOX_EXEC_PATH } from "./seatbelt.js";
 
 export interface SandboxAvailability {
-  /** The usable backend, or null when none is available on this host. */
   backend: SandboxBackend | null;
-  /** Resolved bwrap binary path, when `backend === "bwrap"`. */
   bwrapPath?: string;
-  /** Human-readable explanation, primarily for the null case. */
   reason: string;
 }
 
 export interface DetectOptions {
-  /** Override the platform (for tests). Defaults to `process.platform`. */
   platform?: NodeJS.Platform;
-  /** Bypass the module-level cache (for tests / re-probing). */
   force?: boolean;
 }
 
-let cached: SandboxAvailability | null = null;
+const runCapabilityCheck = createBoundedChildRunner(1);
 const warnedUnavailableContexts = new Set<string>();
+const UNAVAILABLE_RETRY_MS = 30_000;
+let cache = new Map<string, { result: SandboxAvailability; expires: number }>();
+let pending = new Map<string, Promise<SandboxAvailability>>();
 
-/**
- * Detect which filesystem-sandbox backend works on this host, probing for real
- * (Seatbelt: binary presence; bwrap: an actual user-namespace mount probe).
- * Result is cached for the process since it cannot change mid-run.
- */
-export function detectSandboxBackend(
-  options: DetectOptions = {},
-): SandboxAvailability {
-  const platform = options.platform ?? process.platform;
+function environmentKey(platform: NodeJS.Platform): string {
+  return JSON.stringify([platform, process.env.PATH, process.cwd()]);
+}
 
-  if (!options.force && cached && !options.platform) {
-    return cached;
+function cachedResult(key: string): SandboxAvailability | undefined {
+  const entry = cache.get(key);
+  return entry && entry.expires > Date.now() ? entry.result : undefined;
+}
+
+function remember(key: string, result: SandboxAvailability, entries = cache) {
+  if (!entries.has(key) && entries.size >= 64) {
+    const oldest = entries.keys().next().value;
+    if (oldest !== undefined) entries.delete(oldest);
   }
-
-  const result = probe(platform);
-
-  if (!options.platform) {
-    cached = result;
-  }
+  entries.set(key, {
+    result,
+    expires: result.backend ? Infinity : Date.now() + UNAVAILABLE_RETRY_MS,
+  });
   return result;
 }
 
-/** Clear the cached probe result (tests only). */
-export function resetSandboxAvailabilityCache(): void {
-  cached = null;
+export function getCachedSandboxBackendSync(
+  probe: () => SandboxAvailability,
+): SandboxAvailability {
+  const key = environmentKey(process.platform);
+  return cachedResult(key) ?? remember(key, probe());
 }
 
-/**
- * Whether the memory-subagent filesystem sandbox is enabled. It is **on by
- * default**: memory subagents (reflection, memory, init) run
- * as whole confined processes with a scoped write surface, and there is no
- * interactive approve/deny flow that could stand in for it. Set
- * `LETTA_FS_SANDBOX=0` (or `false`) to opt out entirely. When no backend is
- * available on the host, {@link detectSandboxBackend} returns `{backend:null}`
- * and every sandbox entry point no-ops regardless of this flag.
- *
- * Lives in this leaf so both subagent spawning (agent layer) and parent Bash
- * wrapping (tools layer) gate on the same env var without importing each other.
- */
+export function detectSandboxBackend(
+  options: DetectOptions = {},
+): Promise<SandboxAvailability> {
+  const platform = options.platform ?? process.platform;
+  const key = environmentKey(platform);
+  if (!options.force && !pending.has(key)) {
+    const cached = cachedResult(key);
+    if (cached) return Promise.resolve(cached);
+  }
+  const entries = cache;
+  return singleFlight(pending, key, async () => {
+    const result = await probe(platform);
+    return remember(key, result, entries);
+  });
+}
+
+export function resetSandboxAvailabilityCache(): void {
+  cache = new Map();
+  pending = new Map();
+}
+
 export function isFsSandboxEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   const value = env.LETTA_FS_SANDBOX?.trim().toLowerCase();
-  // Default on: only an explicit off-switch disables it.
   return value !== "0" && value !== "false";
 }
 
-/**
- * Whether the cross-agent shell sandbox (per-shell-command confinement of the
- * agent process's spawned shells) is enabled. It is **off by default**: an
- * interactive agent's own shells walling off other agents' memory broke
- * legitimate workflows (agents inspecting `~/.letta/agents`) with kernel
- * `Operation not permitted` errors that no permission mode could approve
- * through. Set `LETTA_FS_SANDBOX=1` (or `true`) to opt in — recommended for
- * multi-tenant deployments (app server, experiment runners) where one host
- * runs many agents that must not read each other's memory.
- *
- * `LETTA_FS_SANDBOX` semantics across both checks:
- *   - unset  → memory subagents sandboxed; agent shells unconfined
- *   - `1`/`true`  → both sandboxed
- *   - `0`/`false` → nothing sandboxed
- */
 export function isShellSandboxEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   const value = env.LETTA_FS_SANDBOX?.trim().toLowerCase();
-  // Opt-in only: an explicit on-switch enables it.
   return value === "1" || value === "true";
 }
 
-/**
- * Emit a loud, once-per-process warning when sandboxing was requested but this
- * host cannot provide a kernel backend. We intentionally continue rather than
- * fail closed: users can still work, but should know filesystem isolation is
- * degraded on this host.
- */
 export function warnSandboxBackendUnavailable(
   availability: SandboxAvailability,
   context: string,
@@ -114,66 +100,68 @@ export function warnSandboxBackendUnavailable(
   );
 }
 
-function probe(platform: NodeJS.Platform): SandboxAvailability {
+export function* sandboxChecks(
+  platform: NodeJS.Platform,
+): Generator<{ file: string; args?: string[] }, SandboxAvailability, boolean> {
   if (platform === "darwin") {
-    if (existsSync(SANDBOX_EXEC_PATH)) {
+    if (!(yield { file: SANDBOX_EXEC_PATH })) {
+      return { backend: null, reason: `${SANDBOX_EXEC_PATH} not found` };
+    }
+    if (
+      yield {
+        file: SANDBOX_EXEC_PATH,
+        args: ["-p", "(version 1)(allow default)", "/usr/bin/true"],
+      }
+    ) {
       return { backend: "seatbelt", reason: "sandbox-exec available" };
     }
-    return {
-      backend: null,
-      reason: `${SANDBOX_EXEC_PATH} not found`,
-    };
+    return { backend: null, reason: "sandbox-exec probe failed" };
   }
-
   if (platform === "linux") {
-    return probeBwrap();
+    for (const dir of (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter(Boolean)) {
+      const file = join(dir, "bwrap");
+      if (!(yield { file })) continue;
+      if (!(yield { file, args: ["--version"] })) break;
+      if (
+        !(yield {
+          file,
+          args: ["--ro-bind", "/", "/", "--unshare-user", "/bin/true"],
+        })
+      ) {
+        return {
+          backend: null,
+          reason: "bwrap present but user namespaces are unavailable",
+        };
+      }
+      return { backend: "bwrap", bwrapPath: file, reason: "bwrap available" };
+    }
+    return { backend: null, reason: "bwrap not found on PATH" };
   }
-
   return {
     backend: null,
     reason: `no filesystem sandbox backend for platform "${platform}"`,
   };
 }
 
-function probeBwrap(): SandboxAvailability {
-  // `bwrap` must exist on PATH (a bundled fallback can be wired in later).
-  const bwrapPath = resolveExecutableOnPath("bwrap");
-  if (!bwrapPath) {
-    return { backend: null, reason: "bwrap not found on PATH" };
+async function probe(platform: NodeJS.Platform): Promise<SandboxAvailability> {
+  const signal = AbortSignal.timeout(10_000);
+  const cwd = process.cwd();
+  const env = { ...process.env };
+  const checks = sandboxChecks(platform);
+  let step = checks.next();
+  while (!step.done) {
+    const { file, args } = step.value;
+    const check = args
+      ? runCapabilityCheck(file, args, { timeoutMs: 5000, signal, cwd, env })
+      : waitWithSignal(access(resolve(cwd, file)), signal);
+    step = checks.next(
+      await check.then(
+        () => true,
+        () => false,
+      ),
+    );
   }
-
-  const version = spawnSync(bwrapPath, ["--version"], { timeout: 5000 });
-  if (version.error || version.status !== 0) {
-    return { backend: null, reason: "bwrap not found on PATH" };
-  }
-
-  // Confirm unprivileged user namespaces actually work (they don't in WSL1 or
-  // some hardened/container hosts). A read-only root + /bin/true is the
-  // cheapest mount that exercises the namespace machinery.
-  const userns = spawnSync(
-    bwrapPath,
-    ["--ro-bind", "/", "/", "--unshare-user", "/bin/true"],
-    { timeout: 5000 },
-  );
-  if (userns.error || userns.status !== 0) {
-    return {
-      backend: null,
-      reason: "bwrap present but user namespaces are unavailable",
-    };
-  }
-
-  return { backend: "bwrap", bwrapPath, reason: "bwrap available" };
-}
-
-function resolveExecutableOnPath(
-  executable: string,
-  envPath: string | undefined = process.env.PATH,
-): string | null {
-  if (isAbsolute(executable) && existsSync(executable)) return executable;
-  for (const dir of (envPath ?? "").split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, executable);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+  return step.value;
 }

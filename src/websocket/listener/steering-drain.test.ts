@@ -25,18 +25,6 @@ import { createTurnDurabilityOwnership } from "./turn-durability-ownership";
 import { createQueuedTurnConsumer } from "./turn-finalizer";
 import type { IncomingMessage } from "./types";
 
-/**
- * Steering: when a running turn sends its next request to the model (here,
- * the continuation after a tool returns), every input queued meanwhile goes
- * with it. Senders' Super Runs and MCP originator tokens must not hold an
- * input back; MCP access is enforced per call instead, and a turn that mixes
- * Super Runs makes its MCP calls without an originator token.
- *
- * Only the tool executor, the model send, and the Cloud MCP endpoint are
- * stubbed. The queue, the drain, the origin swap, the token store, the tool
- * execution context, and the MCP call path are the real implementations.
- */
-
 const TOKENS: Record<string, string> = {
   "run-A": "mst_a.secret-a",
   "run-B": "mst_b.secret-b",
@@ -62,7 +50,6 @@ function input(content: string, superRunId?: string): IncomingMessage {
   };
 }
 
-/** Runs one tool call of a turn started by `original`; `queued` arrives mid-tool. */
 async function runToolReturnContinuation(
   original: IncomingMessage,
   queued: IncomingMessage[],
@@ -79,7 +66,6 @@ async function runToolReturnContinuation(
     origin: "message",
     workingDirectory: process.cwd(),
   });
-  // Bind the turn's tool context to the original input, as turn setup does.
   const { contextId } = captureToolExecutionContext(process.cwd());
   contextIds.push(contextId);
   updateToolExecutionContextMcpOriginator(
@@ -89,6 +75,7 @@ async function runToolReturnContinuation(
   const ownership = createTurnDurabilityOwnership();
   ownership.recordInput(original);
   const modelRequests: unknown[] = [];
+  const frames: string[] = [];
   const approval = { toolCallId: "call-1", toolName: "Bash", toolArgs: "{}" };
 
   const result = await handleApprovalStop({
@@ -98,7 +85,9 @@ async function runToolReturnContinuation(
       kind: "local",
       bufferedAmount: 0,
       isOpen: () => true,
-      send: () => {},
+      send: (payload: string) => {
+        frames.push(payload);
+      },
     },
     agentId: "agent-1",
     conversationId: "conv-1",
@@ -127,7 +116,6 @@ async function runToolReturnContinuation(
         needsUserInput: [],
       }),
       executeApprovalBatch: async () => {
-        // The other senders' inputs arrive while the tool is running.
         for (const message of queued) {
           enqueueInboundUserMessage(runtime, message, undefined);
         }
@@ -151,10 +139,9 @@ async function runToolReturnContinuation(
     } as never,
   });
   expect(result.kind).toBe("terminal");
-  return { runtime, contextId, modelRequests };
+  return { runtime, contextId, modelRequests, frames, lease };
 }
 
-/** Makes one MCP call from the turn's tool context; returns the headers sent. */
 async function nextMcpCallHeaders(contextId: string) {
   const context = getExecutionContextById(contextId);
   if (!context) throw new Error("tool context was released");
@@ -211,7 +198,6 @@ describe("steering drains queued inputs into the next model request", () => {
             input("steer", queuedRun),
           ]);
 
-        // The queued input rides the continuation right after the tool return.
         expect(modelRequests).toHaveLength(1);
         const request = JSON.stringify(modelRequests[0]);
         expect(request).toContain("tool-result");
@@ -219,7 +205,6 @@ describe("steering drains queued inputs into the next model request", () => {
         expect(runtime.queueRuntime.length).toBe(0);
         expect(runtime.queuedMessagesByItemId.size).toBe(0);
 
-        // Only a turn whose inputs all come from one Super Run keeps its token.
         const headers = await nextMcpCallHeaders(contextId);
         if (originalRun && originalRun === queuedRun) {
           expect(headers?.["x-letta-mcp-originator-token"]).toBe(
@@ -231,6 +216,31 @@ describe("steering drains queued inputs into the next model request", () => {
       });
     }
   }
+
+  test("a 5 MiB steering input joins the tool return without cancelling the active turn", async () => {
+    const content = "s".repeat(5 * 1024 * 1024);
+    const queued = input(content);
+    queued.messages = [
+      { role: "user", content, client_message_id: "large-steer" },
+    ];
+    const { frames, lease, modelRequests } = await runToolReturnContinuation(
+      input("original"),
+      [queued],
+    );
+    expect(lease.signal.aborted).toBe(false);
+    expect(
+      frames.some((frame) => frame.includes("Outbound capacity exceeded")),
+    ).toBe(false);
+    const echo = frames.find(
+      (frame) => JSON.parse(frame).delta?.message_type === "user_message",
+    );
+    expect(JSON.parse(echo ?? "null")).toMatchObject({
+      delta: { otid: "large-steer" },
+    });
+    expect(Buffer.byteLength(echo ?? "")).toBeLessThan(4 * 1024 * 1024);
+    expect(modelRequests).toHaveLength(1);
+    expect(JSON.stringify(modelRequests[0]).includes(content)).toBe(true);
+  });
 
   test("inputs from several Super Runs all drain and the turn sends no token", async () => {
     const { runtime, contextId, modelRequests } =

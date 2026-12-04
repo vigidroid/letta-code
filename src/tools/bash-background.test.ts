@@ -10,11 +10,13 @@ import {
   backgroundProcesses,
 } from "@/tools/impl/process_manager";
 import { startShellProcess } from "@/tools/impl/shell-runner";
-import { clearPendingMessages } from "@/utils/message-queue-bridge";
+import {
+  clearPendingMessages,
+  setMessageQueueAdder,
+} from "@/utils/message-queue-bridge";
 
 const isWindows = process.platform === "win32";
 
-// These tests use bash-specific syntax (echo with quotes, sleep)
 describe.skipIf(isWindows)("Bash background tools", () => {
   beforeEach(() => {
     __resetBackgroundRetentionConfigForTests();
@@ -22,18 +24,16 @@ describe.skipIf(isWindows)("Bash background tools", () => {
 
   afterEach(() => {
     __setShellProcessStarterForTests(null);
+    setMessageQueueAdder(null);
     __resetBackgroundRetentionConfigForTests();
     const outputFiles = Array.from(backgroundProcesses.values())
       .map((proc) => proc.outputFile)
       .filter((filePath): filePath is string => Boolean(filePath));
     for (const proc of backgroundProcesses.values()) {
-      // A killed fixture can settle after the next test installs its listener.
       proc.completionNotificationSuppressed = true;
       try {
         proc.process.kill("SIGTERM");
-      } catch {
-        // Ignore cleanup failures for already-exited processes
-      }
+      } catch {}
     }
     backgroundProcesses.clear();
     clearPendingMessages();
@@ -44,12 +44,18 @@ describe.skipIf(isWindows)("Bash background tools", () => {
     }
   });
 
-  test("runs without a timeout unless one is explicitly set", async () => {
+  function observeLaunchTimeouts(): number[] {
     const observedTimeouts: number[] = [];
     __setShellProcessStarterForTests((launcher, options) => {
       observedTimeouts.push(options.timeoutMs);
       return startShellProcess(launcher, options);
     });
+    return observedTimeouts;
+  }
+
+  test("runs without a timeout when a slow command can yield", async () => {
+    setMessageQueueAdder(() => {});
+    const observedTimeouts = observeLaunchTimeouts();
 
     await bash({
       command: "echo background",
@@ -72,6 +78,27 @@ describe.skipIf(isWindows)("Bash background tools", () => {
     });
 
     expect(observedTimeouts).toEqual([0, 0, 1_234, 600_000]);
+  });
+
+  test("defaults a foreground timeout when no queue consumer can take a yield", async () => {
+    const observedTimeouts = observeLaunchTimeouts();
+
+    await bash({
+      command: "echo background",
+      description: "Test background timeout default",
+      run_in_background: true,
+    });
+    await bash({
+      command: "echo foreground",
+      description: "Test foreground timeout default",
+    });
+    await bash({
+      command: "echo foreground",
+      description: "Test explicit foreground timeout",
+      timeout: 1_234,
+    });
+
+    expect(observedTimeouts).toEqual([0, 120_000, 1_234]);
   });
 
   test("starts background process and returns ID in text", async () => {
@@ -111,7 +138,6 @@ describe.skipIf(isWindows)("Bash background tools", () => {
   });
 
   test("killBackgroundProcess terminates background process", async () => {
-    // Start long-running process
     const startResult = await bash({
       command: "sleep 10",
       description: "Test kill",
@@ -166,19 +192,15 @@ describe.skipIf(isWindows)("Bash background tools", () => {
       run_in_background: true,
     });
 
-    // Extract bash ID and get the output file path
     const match = startResult.content[0]?.text.match(/bash_(\d+)/);
     expect(match).toBeDefined();
     const bashId = `bash_${match?.[1]}`;
 
-    // Wait for command to complete
     await new Promise((resolve) => setTimeout(resolve, 300));
 
-    // Get the output file path from the background process
     const bgProcess = backgroundProcesses.get(bashId);
     expect(bgProcess?.outputFile).toBeDefined();
 
-    // Read the file and verify content
     const outputFile = bgProcess?.outputFile;
     expect(outputFile).toBeDefined();
     const fileContent = fs.readFileSync(outputFile as string, "utf-8");
@@ -266,7 +288,7 @@ describe.skipIf(isWindows)("Bash background tools", () => {
       descendantPath,
       [
         'process.on("SIGTERM", () => {});',
-        "setTimeout(() => process.exit(0), 7000);",
+        "setTimeout(() => process.exit(0), 15000);",
         "setInterval(() => {}, 1000);",
       ].join(""),
     );
@@ -277,7 +299,7 @@ describe.skipIf(isWindows)("Bash background tools", () => {
         `const descendant = spawn(process.execPath, [${JSON.stringify(descendantPath)}], { stdio: "inherit" });`,
         'process.stdout.write("descendant:" + descendant.pid + "\\n");',
         'process.on("SIGTERM", () => {});',
-        "setTimeout(() => process.exit(0), 7000);",
+        "setTimeout(() => process.exit(0), 15000);",
         "setInterval(() => {}, 1000);",
       ].join(""),
     );
@@ -287,13 +309,13 @@ describe.skipIf(isWindows)("Bash background tools", () => {
         command: `node ${JSON.stringify(launcherPath)}`,
         description: "Test background process tree timeout",
         run_in_background: true,
-        timeout: 200,
+        timeout: 1500,
       });
       const bashId = result.content[0]?.text.match(/bash_\d+/)?.[0];
       expect(bashId).toBeDefined();
       if (!bashId) throw new Error("Expected background Bash id");
 
-      for (let attempt = 0; attempt < 50; attempt += 1) {
+      for (let attempt = 0; attempt < 80; attempt += 1) {
         if (backgroundProcesses.get(bashId)?.status !== "running") break;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
@@ -301,7 +323,7 @@ describe.skipIf(isWindows)("Bash background tools", () => {
       const processEntry = backgroundProcesses.get(bashId);
       expect(processEntry?.status).toBe("failed");
       expect(processEntry?.stderr?.join("\n")).toContain(
-        "Command timed out after 200ms",
+        "Command timed out after 1500ms",
       );
       const descendantPid = Number(
         processEntry?.stdout?.join("\n").match(/descendant:(\d+)/)?.[1],

@@ -1,6 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -40,7 +39,7 @@ type McpBrokerScope = {
 };
 
 type ParsedMcpRequest = {
-  agentId: string;
+  agentId: string | null;
   path: string;
 };
 
@@ -107,6 +106,13 @@ function parseMcpRequest(
   requestPath: string,
 ): ParsedMcpRequest | null {
   if (requestPath.includes("?") || requestPath.includes("#")) return null;
+  if (
+    method === "POST" &&
+    (requestPath === "/v1/subagent-tools/list" ||
+      requestPath === "/v1/subagent-tools/call")
+  ) {
+    return { agentId: null, path: requestPath };
+  }
   const parts = requestPath.split("/");
   if (
     parts[0] !== "" ||
@@ -174,16 +180,10 @@ function sendJson(
   response.end(body);
 }
 
-/**
- * Start a process-local MCP proxy for one shell execution context. The child
- * receives only an opaque local capability. The parent resolves the context's
- * current originator at request time and adds the bearer to the Cloud request;
- * raw bearer material never enters the child process.
- */
 export function createMcpSubprocessBroker(options: {
   agentId: string;
   getAllowedAgentIds?: () => Promise<ReadonlySet<string>>;
-  getScope: () => McpBrokerScope | null;
+  getScope: () => McpBrokerScope | null | Promise<McpBrokerScope | null>;
   getClient: () => Promise<BrokerUpstreamClient>;
 }): McpSubprocessBroker {
   const socket = socketPath();
@@ -265,14 +265,14 @@ export function createMcpSubprocessBroker(options: {
           !parsed ||
           !initialScope ||
           initialScope.agentId !== options.agentId ||
-          !allowedAgents.has(parsed.agentId)
+          (parsed.agentId !== null && !allowedAgents.has(parsed.agentId))
         ) {
           sendJson(response, 403, { ok: false, error: "Forbidden" });
           return;
         }
 
         const client = await options.getClient();
-        const scope = options.getScope();
+        const scope = await options.getScope();
         if (closed) {
           response.destroy();
           return;
@@ -281,8 +281,6 @@ export function createMcpSubprocessBroker(options: {
           sendJson(response, 403, { ok: false, error: "Forbidden" });
           return;
         }
-        // Discovery needs the same verified identity as execution so Cloud can
-        // omit restricted servers and tools from unauthorized turns.
         const headers = originatorHeaders(scope.originatorToken);
         const value =
           payload.method === "GET"
@@ -309,14 +307,12 @@ export function createMcpSubprocessBroker(options: {
     },
   );
 
-  server.on("error", () => {
-    // The child receives a bounded connection error. Do not crash the host.
-  });
+  server.on("error", () => {});
   server.on("connection", (connection: Socket) => {
     connections.add(connection);
     connection.once("close", () => connections.delete(connection));
   });
-  server.on("listening", () => {
+  server.on("listening", async () => {
     if (closed) {
       server.close();
       return;
@@ -325,21 +321,20 @@ export function createMcpSubprocessBroker(options: {
       const address = server.address();
       if (address && typeof address === "object") {
         try {
-          writeFileSync(socket, String(address.port), {
+          await writeFile(socket, String(address.port), {
             encoding: "utf8",
             flag: "wx",
             mode: 0o600,
           });
+          if (closed) await rm(socket, { force: true });
         } catch {
           server.close();
         }
       }
     } else {
       try {
-        chmodSync(socket, 0o600);
-      } catch {
-        // The random capability still protects the short-lived broker.
-      }
+        await chmod(socket, 0o600);
+      } catch {}
     }
   });
   if (process.platform === "win32") {
@@ -363,16 +358,8 @@ export function createMcpSubprocessBroker(options: {
       connections.clear();
       try {
         server.close();
-      } catch {
-        // The child may exit before the asynchronous listen completes.
-      }
-      if (existsSync(socket)) {
-        try {
-          unlinkSync(socket);
-        } catch {
-          // Best-effort cleanup; the randomized path is never reused.
-        }
-      }
+      } catch {}
+      void rm(socket, { force: true }).catch(() => {});
     },
   };
 }
@@ -471,7 +458,6 @@ async function requestBrokerWithStartupRetry(
   throw lastError;
 }
 
-/** Return the parent-mediated MCP client available to a shell child. */
 export function createMcpSubprocessBrokerClient(
   env: NodeJS.ProcessEnv,
 ): UnifiedMcpClient | null {
@@ -493,7 +479,6 @@ export function createMcpSubprocessBrokerClient(
   };
 }
 
-/** Prefer the parent broker in a shell child; ordinary CLI calls use Cloud. */
 export async function getMcpSubprocessBrokerClientOrDefault(
   env: NodeJS.ProcessEnv,
 ): Promise<UnifiedMcpClient> {

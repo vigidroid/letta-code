@@ -1,5 +1,9 @@
 import type { AgentState } from "@letta-ai/letta-client/resources/agents/agents";
-import { getModelProviderType } from "@/agent/available-models";
+import {
+  getCachedModelProviderType,
+  getModelProviderType,
+  isCachedOpenAICompatibleProxyHandle,
+} from "@/agent/available-models";
 import { resolveModel } from "@/agent/model";
 import { resolveModelHandleFromLlmConfig } from "@/agent/model-handles";
 import type { SkillSource } from "@/agent/skill-sources";
@@ -10,7 +14,10 @@ import type { ModAdapter } from "@/mods/mod-adapter";
 import type { ModPermissionDefinition } from "@/mods/permission-registry";
 import type { ModToolDefinition } from "@/mods/tool-registry";
 import type { ModContext } from "@/mods/types";
-import type { RuntimeContextSnapshot } from "@/runtime-context";
+import {
+  getRuntimeSessionSource,
+  type RuntimeContextSnapshot,
+} from "@/runtime-context";
 import { settingsManager } from "@/settings-manager";
 import { OPENAI_COMPATIBLE_PROXY_UPDATE_ARG } from "@/utils/openai-endpoint";
 import { isRecord } from "@/utils/type-guards";
@@ -32,9 +39,7 @@ import type { ToolsetName, ToolsetPreference } from "./toolset-types";
 export type { ToolsetName, ToolsetPreference } from "./toolset-types";
 
 export interface ClientToolsetConfig {
-  /** Request-scoped base toolset. Omitted preserves the runtime preference. */
   base?: ToolsetPreference;
-  /** Additional bundled client tools to load before applying the allowlist. */
   include?: string[];
 }
 
@@ -54,12 +59,6 @@ function resolveIncludedToolNames(toolNames: string[] | undefined): ToolName[] {
   });
 }
 
-/**
- * Provider types whose models speak the OpenAI API and should use the codex
- * toolset regardless of handle prefix. Handles are unreliable here: BYOK and
- * managed providers use arbitrary prefixes (e.g. "lc-openai/gpt-6-astra",
- * "chatgpt-work/gpt-5.5"), so the provider type is the authoritative signal.
- */
 const OPENAI_PROVIDER_TYPES = new Set([
   "openai",
   "openai-codex",
@@ -71,21 +70,23 @@ export function deriveToolsetFromModel(
   providerType?: string | null,
   options?: { openAICompatibleProxy?: boolean | null },
 ): "codex" | "default" {
-  // Generic OpenAI-compatible endpoints also report provider_type "openai"
-  // (with the openai_compatible_proxy marker in model_settings) but may serve
-  // non-GPT models, so they keep the default toolset.
-  if (
-    providerType &&
-    OPENAI_PROVIDER_TYPES.has(providerType) &&
-    options?.openAICompatibleProxy !== true
-  ) {
-    return "codex";
-  }
   const resolvedModel = resolveModel(modelIdentifier) ?? modelIdentifier;
+  if (
+    options?.openAICompatibleProxy ||
+    isCachedOpenAICompatibleProxyHandle(resolvedModel)
+  ) {
+    return isOpenAIModel(resolvedModel) ? "codex" : "default";
+  }
+  const effectiveProvider =
+    providerType && providerType !== "openai"
+      ? providerType
+      : getCachedModelProviderType(resolvedModel);
+  if (effectiveProvider) {
+    return OPENAI_PROVIDER_TYPES.has(effectiveProvider) ? "codex" : "default";
+  }
   return isOpenAIModel(resolvedModel) ? "codex" : "default";
 }
 
-/** Startup uses the same preset selection and construction as each turn. */
 export async function loadStartupTools(params: {
   modelIdentifier?: string;
   toolset?: ToolsetPreference;
@@ -195,7 +196,6 @@ export async function prepareToolExecutionContextForResolvedTarget(params: {
   clientToolset?: ClientToolsetConfig;
   exclude?: ToolName[];
   clientToolAllowlist?: string[];
-  /** Connection whose copy wins when two connections register one tool name. */
   externalToolOwnerConnectionId?: string;
   workingDirectory?: string;
   permissionModeState?: PermissionModeState;
@@ -297,9 +297,7 @@ export async function prepareToolExecutionContextForScope(params: {
   conversationId?: string | null;
   actingUserId?: string;
   suppressActingUserFallback?: boolean;
-  /** Cloud super run owning this turn, when the relay delivered one. */
   mcpOriginatorSuperRunId?: string;
-  /** Client message ids that started the listener turn owning this context. */
   resolveClientMessageIds?: () => string[];
   turnStartedAt?: number;
   overrideModel?: string | null;
@@ -308,7 +306,6 @@ export async function prepareToolExecutionContextForScope(params: {
   exclude?: ToolName[];
   clientToolset?: ClientToolsetConfig;
   clientToolAllowlist?: string[];
-  /** Connection whose copy wins when two connections register one tool name. */
   externalToolOwnerConnectionId?: string;
   workingDirectory?: string;
   permissionModeState?: PermissionModeState;
@@ -317,10 +314,11 @@ export async function prepareToolExecutionContextForScope(params: {
   bundledSkills?: string[];
   workspaceSandbox?: RuntimeContextSnapshot["workspaceSandbox"];
   executionSettings?: RuntimeContextSnapshot["executionSettings"];
-  /** Foreground yield from the runtime tool policy; unset uses the default. */
   foregroundYieldMs?: number;
+  cachedConversation?: Awaited<
+    ReturnType<ReturnType<typeof getBackend>["retrieveConversation"]>
+  >;
   cachedAgent?: AgentState | null;
-  /** Caller-owned retry/lease policy, applied only to scope metadata reads. */
   readScopeState?: <T>(read: () => Promise<T>) => Promise<T>;
   modContext?: ModContext;
   shouldEnqueueBackground?: () => Promise<boolean>;
@@ -358,7 +356,6 @@ export async function prepareToolExecutionContextForScope(params: {
     modAdapters,
   } = params;
 
-  // Per field: a base-only request keeps the saved include, and vice versa.
   const clientToolset: ClientToolsetConfig | undefined =
     mergeClientToolsetFields(
       requestClientToolset,
@@ -376,9 +373,10 @@ export async function prepareToolExecutionContextForScope(params: {
   const conversationTarget =
     conversationId && conversationId !== "default"
       ? modelTargetFromCarrier(
-          (await readScopeState(() =>
-            backend.retrieveConversation(conversationId),
-          )) as ScopeModelCarrier,
+          (params.cachedConversation ??
+            (await readScopeState(() =>
+              backend.retrieveConversation(conversationId),
+            ))) as ScopeModelCarrier,
         )
       : { model: null, providerType: null, openAICompatibleProxy: false };
 
@@ -419,16 +417,14 @@ export async function prepareToolExecutionContextForScope(params: {
 
   if (
     effectiveModel &&
-    !effectiveProviderType &&
+    (!effectiveProviderType ||
+      (effectiveProviderType === "openai" && !isOpenAIModel(effectiveModel))) &&
     effectiveToolsetPreference === "auto"
   ) {
     try {
       effectiveProviderType =
         (await getModelProviderType(effectiveModel)) ?? null;
-    } catch {
-      // Model metadata is best-effort. Handle-based classification remains
-      // available when the provider inventory cannot be fetched.
-    }
+    } catch {}
   }
 
   const scopedConversationId = conversationId ?? "default";
@@ -450,6 +446,7 @@ export async function prepareToolExecutionContextForScope(params: {
     modAdapters,
     agent: agent as AgentState | null,
     runtimeContext: {
+      sessionSource: getRuntimeSessionSource(),
       connectionId,
       environmentDeviceId,
       agentId,
@@ -459,9 +456,7 @@ export async function prepareToolExecutionContextForScope(params: {
       ...(suppressActingUserFallback
         ? { suppressActingUserFallback: true }
         : {}),
-      // A newly scoped execution context must never inherit ambient authority.
       mcpOriginatorSuperRunId: mcpOriginatorSuperRunId ?? null,
-      // Nor another turn's client message ids.
       resolveClientMessageIds,
       turnStartedAt,
       workingDirectory,
@@ -470,7 +465,6 @@ export async function prepareToolExecutionContextForScope(params: {
       ...(bundledSkills !== undefined ? { bundledSkills } : {}),
       ...(workspaceSandbox !== undefined ? { workspaceSandbox } : {}),
       executionSettings,
-      // Always set so a turn never inherits another conversation's yield.
       foregroundYieldMs,
     },
   });
@@ -528,23 +522,12 @@ export async function clearPersistedClientToolRules(
   }
 }
 
-/**
- * Force switch to a specific toolset regardless of model.
- *
- * @param toolsetName - The toolset to switch to
- */
 export async function forceToolsetSwitch(
   toolsetName: ToolsetName,
 ): Promise<void> {
   await loadTools(undefined, { resolvedToolset: toolsetName });
 }
 
-/**
- * Switches the loaded toolset based on the target model identifier.
- *
- * @param modelIdentifier - The model handle/id
- * @param providerType - Provider type used to refine toolset derivation
- */
 export async function switchToolsetForModel(
   modelIdentifier: string,
   providerType?: string | null,

@@ -1,6 +1,6 @@
 import type { Stream } from "@letta-ai/letta-client/core/streaming";
+import type { AgentState } from "@letta-ai/letta-client/resources/agents/agents";
 import type { LettaStreamingResponse } from "@letta-ai/letta-client/resources/agents/messages";
-import type { ApprovalResult } from "@/agent/approval-execution";
 import { fetchRunErrorInfo } from "@/agent/approval-recovery";
 import {
   CHATGPT_PLAN_ROTATION_MAX_SWAPS_PER_TURN,
@@ -27,6 +27,7 @@ import { trackBoundaryError } from "@/telemetry/error-reporting";
 import type { StopReasonType } from "@/types/protocol_v2";
 import { isCloudApiDeploymentInterrupted } from "@/utils/cloud-api-shutdown";
 import { isDebugEnabled } from "@/utils/debug";
+import { bindTurnDeliveryOwner } from "./approval-delivery-owner";
 import { EMPTY_RESPONSE_MAX_RETRIES } from "./constants";
 import { getConversationWorkingDirectory } from "./cwd";
 import { emitInterruptApprovals, populateInterruptQueue } from "./interrupts";
@@ -40,13 +41,13 @@ import {
 } from "./recoverable-notices";
 import {
   finalizeHandledRecoveryTurn,
-  getApprovalToolCallDesyncErrorText,
   shouldAttemptPostStopApprovalRecovery,
 } from "./recovery";
 import type {
   RecoveryAuthorityStore,
   RecoveryEvidenceWriter,
 } from "./recovery-evidence";
+import { getRecoveryEligibility } from "./recovery-ownership";
 import {
   clearRecoveredApprovalStateUnlessRetained,
   evictConversationRuntimeIfIdle,
@@ -65,22 +66,23 @@ import {
   createTurnCorrelation,
   type TurnCorrelation,
 } from "./turn-correlation";
-import { createTurnDurabilityOwnership } from "./turn-durability-ownership";
 import {
   createQueuedTurnConsumer,
-  createTurnFinalizer,
-} from "./turn-finalizer";
+  createTurnDurabilityOwnership,
+  type TurnContinuationMetadata,
+} from "./turn-durability-ownership";
+import { createTurnFinalizer } from "./turn-finalizer";
 import {
-  createDeploymentRecoveryTurnInput,
   rebuildTurnInputWithFreshDenials,
   refreshTurnInputOtidsForNewRequest,
   updateTurnInputMessagesPreservingOtids,
 } from "./turn-input-state";
 import type { TurnLease } from "./turn-lifecycle";
 import { finishTurnIfMaxTurnsReached } from "./turn-max-turns";
-import { notifyTurnFinished, notifyTurnStarted } from "./turn-observers";
+import { observeListenerTurn } from "./turn-observers";
 import {
-  prepareProviderRetryInput,
+  getPostStopErrorDetails,
+  sendPostStopRetry,
   shouldRetryPostStopTurn,
   startTurnInput,
 } from "./turn-send";
@@ -92,13 +94,9 @@ import type { ConversationRuntime, IncomingMessage } from "./types";
 export async function handleIncomingMessage(
   ...args: Parameters<typeof handleIncomingMessageInner>
 ): Promise<void> {
-  const [msg] = args;
-  notifyTurnStarted(msg);
-  try {
-    await handleIncomingMessageInner(...args);
-  } finally {
-    notifyTurnFinished(msg);
-  }
+  return observeListenerTurn(args[0], args[2].listener, () =>
+    handleIncomingMessageInner(...args),
+  );
 }
 async function handleIncomingMessageInner(
   msg: IncomingMessage,
@@ -144,19 +142,12 @@ async function handleIncomingMessageInner(
     existingTurnCorrelation ??
     createTurnCorrelation(runtime, msg, activeDequeuedBatchId);
   const msgRunIds: string[] = [];
-  let lastExecutionResults: ApprovalResult[] | null = null;
-  let lastExecutingToolCallIds: string[] = [];
-  let lastNeedsUserInputToolCallIds: string[] = [];
-  const durabilityOwnership = createTurnDurabilityOwnership();
-  const recordApprovalProgress = (
-    progress: Parameters<typeof durabilityOwnership.record>[0],
-  ) => {
-    ({
-      lastExecutionResults,
-      lastExecutingToolCallIds,
-      lastNeedsUserInputToolCallIds,
-    } = durabilityOwnership.record(progress));
+  let approvalProgress: TurnContinuationMetadata = {
+    lastExecutionResults: null,
+    lastExecutingToolCallIds: [],
+    lastNeedsUserInputToolCallIds: [],
   };
+  const durabilityOwnership = createTurnDurabilityOwnership();
   const interruptedRevisionRef = { current: initialInterruptedRevision };
   durabilityOwnership.recordInput(msg);
   const turnLease =
@@ -165,23 +156,22 @@ async function handleIncomingMessageInner(
       origin: "message",
       workingDirectory: turnWorkingDirectory,
     });
-  if (connectionId) {
-    runtime.activeConnectionId = connectionId;
-  }
-  const originConnectionCanResume = connectionId
-    ? runtime.listener.connections.get(connectionId)?.options
-        .connectionIdCanResume !== false
-    : false;
+  const originConnectionCanResume = bindTurnDeliveryOwner(
+    runtime,
+    connectionId,
+  );
   if (!runtime.turnLifecycle.isCurrent(turnLease))
     throw new Error("Cannot continue a turn with a stale lifecycle lease");
   const turnAbortSignal = turnLease.signal;
   const buffers = createBuffers(agentId ?? undefined);
+  let cachedTitleAgent: AgentState | null = null;
   const finalizer = createTurnFinalizer({
     runtime,
     turnLease,
     socket,
     ownership: durabilityOwnership,
     turnCorrelation,
+    getCachedAgent: () => cachedTitleAgent,
     buffers,
     agentId,
     conversationId,
@@ -216,6 +206,16 @@ async function handleIncomingMessageInner(
     });
     telemetry.setCurrentAgentId(agentId ?? null);
     let turnToolContextId: string | null = null;
+    const queuedConsumer = () =>
+      createQueuedTurnConsumer({
+        parkedInput: msg,
+        turnToolContextId,
+        runtime,
+        ownership: durabilityOwnership,
+        interruptedRevisionRef,
+        recoveryLineageId,
+        recoveryEvidenceWriter,
+      });
     const setup = await prepareListenerTurn({
       msg,
       runtime,
@@ -227,28 +227,22 @@ async function handleIncomingMessageInner(
       turnLease,
       onStatusChange,
       connectionId,
-      // Background work started this turn reports back under these ids.
-      resolveClientMessageIds: () => turnCorrelation.clientMessageIds,
+      resolveClientMessageIds: turnCorrelation.resolveClientMessageIds,
     });
-    if (setup.kind === "interrupted") {
-      finishTurn({
-        stopReason: "cancelled",
-        socket,
-        agentId,
-        conversationId,
-      });
-      return;
-    }
-    if (setup.kind === "cancelled") {
+    if (setup.kind === "interrupted" || setup.kind === "cancelled") {
       finishTurn({
         stopReason: "cancelled",
         agentId: agentId || null,
         conversationId,
-        errorNotice: {
-          message: setup.reason,
-          cancelRequested: turnAbortSignal.aborted,
-          abortSignal: turnAbortSignal,
-        },
+        ...(setup.kind === "interrupted"
+          ? { socket }
+          : {
+              errorNotice: {
+                message: setup.reason,
+                cancelRequested: turnAbortSignal.aborted,
+                abortSignal: turnAbortSignal,
+              },
+            }),
       });
       return;
     }
@@ -257,6 +251,7 @@ async function handleIncomingMessageInner(
     const overrideModel = setup.overrideModel;
     let pendingNormalizationInterruptedToolCallIds =
       setup.pendingNormalizationInterruptedToolCallIds;
+    cachedTitleAgent = setup.getCachedAgent();
     const initial = await startTurnInput({
       conversationId,
       agentId,
@@ -268,7 +263,7 @@ async function handleIncomingMessageInner(
       preparedToolContext: setup.preparedToolContext.preparedToolContext,
       overrideModel,
       responseFormat: msg.responseFormat,
-      actingUserId: msg.suppressActingUserFallback ? null : msg.actingUserId,
+      getActingUserId: () => durabilityOwnership.actingUserId,
       getInput: () => turnInput,
       getInterruptedToolCallIds: () =>
         pendingNormalizationInterruptedToolCallIds,
@@ -389,9 +384,7 @@ async function handleIncomingMessageInner(
           conversationId,
           workingDirectory: turnWorkingDirectory,
           permissionMode: turnPermissionModeState.mode,
-          actingUserId: msg.suppressActingUserFallback
-            ? null
-            : msg.actingUserId,
+          actingUserId: durabilityOwnership.actingUserId,
           assistantMessage: findLastAssistantText(transcriptLines),
           transcriptLines,
           getCachedAgent: setup.getCachedAgent,
@@ -432,19 +425,16 @@ async function handleIncomingMessageInner(
           break;
         }
         const latestErrorInfo = result.errorInfo;
-        const errorDetail =
-          getApprovalToolCallDesyncErrorText(latestErrorInfo ?? {}) ||
-          latestErrorInfo?.detail ||
-          latestErrorInfo?.message ||
-          runErrorInfo?.detail ||
-          runErrorInfo?.message ||
-          fallbackError ||
-          null;
+        const { errorDetail, retryErrorDetail } = getPostStopErrorDetails(
+          latestErrorInfo,
+          runErrorInfo,
+          fallbackError,
+        );
         const quotaError = latestErrorInfo ?? runErrorInfo ?? errorDetail;
         const deploymentInterrupted =
           isCloudApiDeploymentInterrupted(latestErrorInfo) ||
           isCloudApiDeploymentInterrupted(runErrorInfo);
-        if (
+        const shouldRecoverApproval =
           !deploymentInterrupted &&
           shouldAttemptPostStopApprovalRecovery({
             stopReason,
@@ -454,8 +444,17 @@ async function handleIncomingMessageInner(
             latestErrorText:
               latestErrorInfo?.detail ?? latestErrorInfo?.message ?? null,
             fallbackError,
-          })
+          });
+        const ownsApprovalRecovery =
+          shouldRecoverApproval &&
+          (await getRecoveryEligibility(runtime)) === "owned";
+        if (
+          shouldRecoverApproval &&
+          finishIfInterrupted(lastRunId || runtime.activeRunId)
         ) {
+          break;
+        }
+        if (ownsApprovalRecovery) {
           postStopApprovalRecoveryRetries += 1;
           emitRecoverableStatusNotice(socket, runtime, {
             kind: "stale_approval_conflict_recovery",
@@ -466,7 +465,6 @@ async function handleIncomingMessageInner(
             agentId,
             conversationId,
           });
-
           try {
             const agent = await retrieveResumeState(agentId, conversationId);
             const { pendingApprovals: existingApprovals } =
@@ -523,7 +521,6 @@ async function handleIncomingMessageInner(
           );
           continue;
         }
-
         if (
           !deploymentInterrupted &&
           isEmptyResponseRetryable(
@@ -676,49 +673,39 @@ async function handleIncomingMessageInner(
           providerAttempts: llmApiErrorRetries,
           stopReason: (stopReason as StopReasonType) || "error",
           runId: lastRunId,
-          errorDetail,
+          errorDetail: retryErrorDetail,
         });
         if (finishIfInterrupted(lastRunId || runtime.activeRunId)) {
           break;
         }
         if (shouldRetry) {
-          if (deploymentInterrupted) {
-            deploymentRecoveryAttempts += 1;
-            turnInput = createDeploymentRecoveryTurnInput();
-          } else {
-            llmApiErrorRetries += 1;
-            turnInput = await prepareProviderRetryInput({
-              input: turnInput,
-              errorDetail,
-              attempt: llmApiErrorRetries,
-              socket,
-              runtime,
-              turnLease,
-              agentId,
-              conversationId,
-              runId: lastRunId,
-            });
-          }
-          setTurnLoopStatus(runtime, turnLease, "SENDING_API_REQUEST", {
-            agent_id: agentId,
-            conversation_id: conversationId,
+          if (deploymentInterrupted) deploymentRecoveryAttempts += 1;
+          else llmApiErrorRetries += 1;
+          const retry = await sendPostStopRetry({
+            deploymentInterrupted,
+            input: turnInput,
+            errorDetail: retryErrorDetail,
+            attempt: llmApiErrorRetries,
+            socket,
+            runtime,
+            turnLease,
+            agentId,
+            conversationId,
+            runId: lastRunId,
+            sender: turnInputSender,
+            setInput: (input) => {
+              turnInput = input;
+            },
+            finishIfInterrupted,
+            turnCorrelation,
+            noCoalesce: msg.noCoalesce,
+            onConsumeQueuedTurn: queuedConsumer().onConsumeQueuedTurn,
+            onDequeued: (batchId) => {
+              activeDequeuedBatchId = batchId;
+            },
           });
-          const retryInputWithSkillContent = deploymentInterrupted
-            ? turnInput.messages
-            : injectQueuedSkillContent(turnInput.messages, {
-                socket,
-                runtime,
-                agentId,
-                conversationId,
-              });
-          const retrySendResult = await turnInputSender.send(
-            retryInputWithSkillContent,
-          );
-          turnInput = updateTurnInputMessagesPreservingOtids(
-            turnInput,
-            retryInputWithSkillContent,
-          );
-          const retryStream = turnInputSender.accept(retrySendResult);
+          if (retry.kind === "interrupted") break;
+          const retryStream = turnInputSender.accept(retry.result);
           if (!retryStream) {
             return;
           }
@@ -794,15 +781,7 @@ async function handleIncomingMessageInner(
         turnToolContextId,
         turnLease,
         turnCorrelation,
-        ...createQueuedTurnConsumer({
-          parkedInput: msg,
-          turnToolContextId,
-          runtime,
-          ownership: durabilityOwnership,
-          interruptedRevisionRef,
-          recoveryLineageId,
-          recoveryEvidenceWriter,
-        }),
+        ...queuedConsumer(),
         processOwnedTurn: msg.processOwnedTurn === true,
         originConnectionId: msg.connectionId,
         originConnectionCanResume,
@@ -813,7 +792,7 @@ async function handleIncomingMessageInner(
         buildSendOptions,
         onContinuationSendError: (progress) => {
           continuationSendFailed = true;
-          recordApprovalProgress(progress);
+          approvalProgress = durabilityOwnership.record(progress);
         },
         dependencies: recoveryEvidenceWriter
           ? { recordListenerWork: recoveryEvidenceWriter }
@@ -839,7 +818,7 @@ async function handleIncomingMessageInner(
       pendingNormalizationInterruptedToolCallIds =
         approvalResult.pendingNormalizationInterruptedToolCallIds;
       turnToolContextId = approvalResult.turnToolContextId;
-      recordApprovalProgress(approvalResult);
+      approvalProgress = durabilityOwnership.record(approvalResult);
       lastApprovalContinuationAccepted =
         approvalResult.lastApprovalContinuationAccepted;
 
@@ -856,9 +835,7 @@ async function handleIncomingMessageInner(
       if (approvalResult.kind === "interrupted") {
         if (runtime.turnLifecycle.isCurrent(turnLease)) {
           populateInterruptQueue(runtime, {
-            lastExecutionResults,
-            lastExecutingToolCallIds,
-            lastNeedsUserInputToolCallIds,
+            ...approvalProgress,
             agentId,
             conversationId,
           });
@@ -890,6 +867,7 @@ async function handleIncomingMessageInner(
         return;
       }
 
+      llmApiErrorRetries = 0;
       stream = approvalResult.stream;
       turnToolContextId = getStreamToolContextId(
         stream as Stream<LettaStreamingResponse>,
@@ -905,16 +883,12 @@ async function handleIncomingMessageInner(
     const canParkUnsentResults =
       runtime.turnLifecycle.isCurrent(turnLease) &&
       !lastApprovalContinuationAccepted;
-    // Executed results the server never accepted must ride the next input,
-    // whether the turn was aborted or the continuation POST itself failed.
     if (
       canParkUnsentResults &&
       (turnAbortSignal.aborted || continuationSendFailed)
     ) {
       populateInterruptQueue(runtime, {
-        lastExecutionResults,
-        lastExecutingToolCallIds,
-        lastNeedsUserInputToolCallIds,
+        ...approvalProgress,
         agentId,
         conversationId,
       });
@@ -922,7 +896,7 @@ async function handleIncomingMessageInner(
     if (turnAbortSignal.aborted) {
       if (canParkUnsentResults) {
         emitInterruptApprovals(socket, runtime, {
-          lastExecutionResults,
+          lastExecutionResults: approvalProgress.lastExecutionResults,
           runId: runtime.activeRunId || msgRunIds[msgRunIds.length - 1],
           agentId,
           conversationId,

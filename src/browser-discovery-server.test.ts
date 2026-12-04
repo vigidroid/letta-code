@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { type AddressInfo, createConnection } from "node:net";
 import { join, relative } from "node:path";
+import { promisify } from "node:util";
 import { isProcessAlive } from "@/utils/process-liveness";
 import {
   BROWSER_DISCOVERY_HOST,
@@ -14,9 +15,6 @@ import {
 const handles: BrowserDiscoveryServerHandle[] = [];
 const blockers: Server[] = [];
 const tempDirs: string[] = [];
-// Cold Node starts on loaded Windows runners can take several seconds. A
-// fixture kept alive by a leaked handle never exits, so this still catches
-// the leak, within the unit runner's 15 second test timeout.
 const NODE_FIXTURE_TIMEOUT_MS = 10_000;
 
 afterEach(async () => {
@@ -153,9 +151,6 @@ describe("browser discovery server", () => {
       `Discovery takeover blocker did not close port ${port}`,
     );
     blockers.splice(blockers.indexOf(blocker), 1);
-    // Keep a referenced watchdog while waiting: the production retry timer is
-    // intentionally unref'd, and Bun on Windows does not schedule it when the
-    // test harness is otherwise the only remaining owner of the event loop.
     const address = await withTimeout(
       handle.ready,
       2_000,
@@ -240,14 +235,13 @@ setTimeout(() => undefined, 500);
 await startBrowserDiscoveryServer({ port: 0 }).ready;
 setTimeout(() => undefined, 500);
 `);
-    const result = spawnSync("bun", [fixture], {
+    const { stdout, stderr } = await promisify(execFile)("bun", [fixture], {
       encoding: "utf8",
       timeout: NODE_FIXTURE_TIMEOUT_MS,
     });
 
-    expect(result.status).toBe(0);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe("");
+    expect(stdout).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("a fixed-port contender does not keep the published Node runtime alive", async () => {
@@ -259,14 +253,13 @@ setTimeout(() => undefined, 500);
 startBrowserDiscoveryServer({ port: ${port}, retryDelayMs: 10 });
 setTimeout(() => undefined, 500);
 `);
-    const result = spawnSync("node", [fixture], {
+    const { stdout, stderr } = await promisify(execFile)("node", [fixture], {
       encoding: "utf8",
       timeout: NODE_FIXTURE_TIMEOUT_MS,
     });
 
-    expect(result.status).toBe(0);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe("");
+    expect(stdout).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("early close does not leave an unhandled ready rejection in Node", async () => {
@@ -275,14 +268,13 @@ const handle = startBrowserDiscoveryServer({ port: 0 });
 await handle.close();
 console.log("closed");
 `);
-    const result = spawnSync("node", [fixture], {
+    const { stdout, stderr } = await promisify(execFile)("node", [fixture], {
       encoding: "utf8",
       timeout: NODE_FIXTURE_TIMEOUT_MS,
     });
 
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe("closed");
-    expect(result.stderr).toBe("");
+    expect(stdout.trim()).toBe("closed");
+    expect(stderr).toBe("");
   });
 });
 
@@ -367,9 +359,6 @@ async function readFirstLine(
     let output = "";
     const timeout = setTimeout(() => {
       cleanup();
-      // Windows CI has stalled here past 10s while later Node fixtures in
-      // the same job start in about 1s. Say whether Node was still running
-      // and what reached the pipe, to tell a stalled Node from a missed event.
       const alive = child.pid !== undefined && isProcessAlive(child.pid);
       reject(
         new Error(

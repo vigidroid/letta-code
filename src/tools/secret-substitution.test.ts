@@ -41,6 +41,11 @@ import {
 } from "@/utils/secrets-store";
 import { createTempRuntimeScriptCommand } from "./runtime-script";
 
+const SHELL_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
+const SHELL_TEST_TIMEOUT_MS = process.platform === "win32" ? 25_000 : 5_000;
+const LONG_SHELL_TEST_TIMEOUT_MS =
+  process.platform === "win32" ? 30_000 : 15_000;
+
 const AGENT_A = "agent-secret-substitution-a";
 const AGENT_B = "agent-secret-substitution-b";
 const SECRET_KEY = "WS_SECRET_TOKEN";
@@ -170,7 +175,6 @@ describe("subagent secret inheritance", () => {
         runtimeContext: {
           agentId: AGENT_A,
           workingDirectory: process.cwd(),
-          // Always scoped so the test ignores any ambient subagent env.
           executionSettings: {
             allowed_tools: [],
             disallowed_tools: [],
@@ -189,7 +193,7 @@ describe("subagent secret inheritance", () => {
         "Bash",
         {
           command: `${runtimeScript.command} $${PARENT_ONLY_KEY} $${SECRET_KEY}`,
-          timeout: 5000,
+          timeout: SHELL_TIMEOUT_MS,
         },
         { toolContextId: prepared.contextId },
       );
@@ -201,32 +205,44 @@ describe("subagent secret inheritance", () => {
     }
   }
 
-  test("a subagent resolves a parent-only secret and scrubs it from output", async () => {
-    const text = await runBash(
-      `const v = process.env.${PARENT_ONLY_KEY}; process.stdout.write((v === ${JSON.stringify(PARENT_ONLY_VALUE)} ? 'inherited ' : 'missing ') + (v ?? ''))`,
-      true,
-    );
-    expect(text).toContain("inherited");
-    expect(text).toContain(`${PARENT_ONLY_KEY}=<REDACTED>`);
-    expect(text).not.toContain(PARENT_ONLY_VALUE);
-  });
+  test(
+    "a subagent resolves a parent-only secret and scrubs it from output",
+    async () => {
+      const text = await runBash(
+        `const v = process.env.${PARENT_ONLY_KEY}; process.stdout.write((v === ${JSON.stringify(PARENT_ONLY_VALUE)} ? 'inherited ' : 'missing ') + (v ?? ''))`,
+        true,
+      );
+      expect(text).toContain("inherited");
+      expect(text).toContain(`${PARENT_ONLY_KEY}=<REDACTED>`);
+      expect(text).not.toContain(PARENT_ONLY_VALUE);
+    },
+    SHELL_TEST_TIMEOUT_MS,
+  );
 
-  test("the subagent's own secret overrides the parent's", async () => {
-    const text = await runBash(
-      `process.stdout.write(process.env.${SECRET_KEY} === ${JSON.stringify(SECRET_A)} ? 'own' : 'parent')`,
-      true,
-    );
-    expect(text).toContain("own");
-  });
+  test(
+    "the subagent's own secret overrides the parent's",
+    async () => {
+      const text = await runBash(
+        `process.stdout.write(process.env.${SECRET_KEY} === ${JSON.stringify(SECRET_A)} ? 'own' : 'parent')`,
+        true,
+      );
+      expect(text).toContain("own");
+    },
+    SHELL_TEST_TIMEOUT_MS,
+  );
 
-  test("a non-subagent agent does not inherit secrets", async () => {
-    const text = await runBash(
-      `process.stdout.write(process.env.${PARENT_ONLY_KEY} ? 'inherited' : 'missing')`,
-      false,
-    );
-    expect(text).toContain("missing");
-    expect(lookups).toEqual([]);
-  });
+  test(
+    "a non-subagent agent does not inherit secrets",
+    async () => {
+      const text = await runBash(
+        `process.stdout.write(process.env.${PARENT_ONLY_KEY} ? 'inherited' : 'missing')`,
+        false,
+      );
+      expect(text).toContain("missing");
+      expect(lookups).toEqual([]);
+    },
+    SHELL_TEST_TIMEOUT_MS,
+  );
 });
 
 describe("scoped shell secret execution", () => {
@@ -238,7 +254,7 @@ describe("scoped shell secret execution", () => {
     {
       name: "Bash",
       toolNames: ["Bash"],
-      buildArgs: (command) => ({ command, timeout: 5000 }),
+      buildArgs: (command) => ({ command, timeout: SHELL_TIMEOUT_MS }),
     },
     {
       name: "exec_command",
@@ -248,57 +264,48 @@ describe("scoped shell secret execution", () => {
   ];
 
   for (const tool of stringShellTools) {
-    test(`${tool.name} injects and scrubs secrets within a scoped agent context`, async () => {
-      await seedSecret(AGENT_A, SECRET_A);
-      const runtimeScript = createTempRuntimeScriptCommand(
-        `process.stdout.write(process.env.${SECRET_KEY} ?? '')`,
-      );
-      const prepared = await prepareToolExecutionContextForSpecificTools(
-        tool.toolNames,
-        {
-          runtimeContext: {
-            agentId: AGENT_A,
+    test(
+      `${tool.name} injects and scrubs secrets within a scoped agent context`,
+      async () => {
+        await seedSecret(AGENT_A, SECRET_A);
+        const runtimeScript = createTempRuntimeScriptCommand(
+          `process.stdout.write(process.env.${SECRET_KEY} ?? '')`,
+        );
+        const prepared = await prepareToolExecutionContextForSpecificTools(
+          tool.toolNames,
+          {
+            runtimeContext: {
+              agentId: AGENT_A,
+              workingDirectory: process.cwd(),
+            },
             workingDirectory: process.cwd(),
           },
-          workingDirectory: process.cwd(),
-        },
-      );
-
-      try {
-        const result = await executeTool(
-          tool.name,
-          tool.buildArgs(`${runtimeScript.command} $${SECRET_KEY}`),
-          { toolContextId: prepared.contextId },
         );
 
-        const text = asText(result.toolReturn);
-        expect(result.status).toBe("success");
-        expect(text).toContain(`${SECRET_KEY}=<REDACTED>`);
-        expect(text).not.toContain(SECRET_A);
-      } finally {
-        releaseToolExecutionContext(prepared.contextId);
-        runtimeScript.cleanup();
-      }
-    });
+        try {
+          const result = await executeTool(
+            tool.name,
+            tool.buildArgs(`${runtimeScript.command} $${SECRET_KEY}`),
+            { toolContextId: prepared.contextId },
+          );
+
+          const text = asText(result.toolReturn);
+          expect(result.status).toBe("success");
+          expect(text).toContain(`${SECRET_KEY}=<REDACTED>`);
+          expect(text).not.toContain(SECRET_A);
+        } finally {
+          releaseToolExecutionContext(prepared.contextId);
+          runtimeScript.cleanup();
+        }
+      },
+      SHELL_TEST_TIMEOUT_MS,
+    );
   }
 });
 
-/**
- * Ambient runtime credential containment (LET-10106). A Cloud sandbox child
- * printed the full runtime key to stderr after an env-file parse failure even
- * though the command never referenced $LETTA_API_KEY; the redaction set only
- * covered command-referenced agent secrets. These tests use a deterministic
- * fake env-file parser and a sentinel credential — never a real key.
- */
 const AMBIENT_SENTINEL = "sk-lettatest-SENTINEL-credential-0123456789abcdef";
 const AMBIENT_PLACEHOLDER = "LETTA_API_KEY=<REDACTED>";
 
-/**
- * Deterministic stand-in for the incident's env-file parser: reads an env
- * file, fails to parse it, and echoes its environment (including the ambient
- * runtime key) to stderr before exiting nonzero. The command line never
- * references $LETTA_API_KEY.
- */
 const FAKE_ENV_PARSER_SCRIPT = `
 const fs = require("node:fs");
 const file = process.argv[2];
@@ -391,9 +398,6 @@ describe("ambient runtime credential redaction", () => {
   });
 
   test("truncateHookFeedback scrubs the ambient key from excerpt and overflow file", () => {
-    // Directly covers the scrub point every hook-feedback caller shares,
-    // including paths that never pass through the tool manager (e.g.
-    // session-start feedback).
     const oversized = `start ${AMBIENT_SENTINEL} ${"p".repeat(12000)} ${AMBIENT_SENTINEL}`;
     const excerpt = truncateHookFeedback(oversized, process.cwd());
     expect(excerpt).not.toContain(AMBIENT_SENTINEL);
@@ -408,62 +412,67 @@ describe("ambient runtime credential redaction", () => {
     expect(overflowContent).toContain(AMBIENT_PLACEHOLDER);
   });
 
-  test("failing env-file parser never leaks the ambient key to the model or telemetry", async () => {
-    const telemetryCalls: Array<{ errorType?: string; payload?: string }> = [];
-    const originalTrackToolUsage = telemetry.trackToolUsage;
-    telemetry.trackToolUsage = ((
-      _toolName: string,
-      _success: boolean,
-      _duration: number,
-      _responseLength?: number,
-      errorType?: string,
-      stderr?: string,
-    ) => {
-      telemetryCalls.push({ errorType, payload: stderr });
-    }) as typeof telemetry.trackToolUsage;
+  test(
+    "failing env-file parser never leaks the ambient key to the model or telemetry",
+    async () => {
+      const telemetryCalls: Array<{ errorType?: string; payload?: string }> =
+        [];
+      const originalTrackToolUsage = telemetry.trackToolUsage;
+      telemetry.trackToolUsage = ((
+        _toolName: string,
+        _success: boolean,
+        _duration: number,
+        _responseLength?: number,
+        errorType?: string,
+        stderr?: string,
+      ) => {
+        telemetryCalls.push({ errorType, payload: stderr });
+      }) as typeof telemetry.trackToolUsage;
 
-    const parser = createTempRuntimeScriptCommand(FAKE_ENV_PARSER_SCRIPT);
-    const prepared = await prepareToolExecutionContextForSpecificTools(
-      ["Bash"],
-      {
-        runtimeContext: {
-          agentId: AGENT_A,
-          workingDirectory: process.cwd(),
-        },
-        workingDirectory: process.cwd(),
-      },
-    );
-
-    const streamedChunks: string[] = [];
-    try {
-      const result = await executeTool(
-        "Bash",
-        // The command never references $LETTA_API_KEY; the child prints it.
-        // The env file is deliberately missing so the parse failure is
-        // deterministic regardless of the checkout's contents.
-        { command: `${parser.command} .env-letta-test-missing`, timeout: 5000 },
+      const parser = createTempRuntimeScriptCommand(FAKE_ENV_PARSER_SCRIPT);
+      const prepared = await prepareToolExecutionContextForSpecificTools(
+        ["Bash"],
         {
-          toolContextId: prepared.contextId,
-          onOutput: (chunk) => streamedChunks.push(chunk),
+          runtimeContext: {
+            agentId: AGENT_A,
+            workingDirectory: process.cwd(),
+          },
+          workingDirectory: process.cwd(),
         },
       );
 
-      const text = asText(result.toolReturn);
-      expect(result.status).toBe("error");
-      expect(text).not.toContain(AMBIENT_SENTINEL);
-      expect(text).toContain(AMBIENT_PLACEHOLDER);
-      for (const chunk of streamedChunks) {
-        expect(chunk).not.toContain(AMBIENT_SENTINEL);
+      const streamedChunks: string[] = [];
+      try {
+        const result = await executeTool(
+          "Bash",
+          {
+            command: `${parser.command} .env-letta-test-missing`,
+            timeout: SHELL_TIMEOUT_MS,
+          },
+          {
+            toolContextId: prepared.contextId,
+            onOutput: (chunk) => streamedChunks.push(chunk),
+          },
+        );
+
+        const text = asText(result.toolReturn);
+        expect(result.status).toBe("error");
+        expect(text).not.toContain(AMBIENT_SENTINEL);
+        expect(text).toContain(AMBIENT_PLACEHOLDER);
+        for (const chunk of streamedChunks) {
+          expect(chunk).not.toContain(AMBIENT_SENTINEL);
+        }
+        for (const call of telemetryCalls) {
+          expect(call.payload ?? "").not.toContain(AMBIENT_SENTINEL);
+        }
+      } finally {
+        telemetry.trackToolUsage = originalTrackToolUsage;
+        releaseToolExecutionContext(prepared.contextId);
+        parser.cleanup();
       }
-      for (const call of telemetryCalls) {
-        expect(call.payload ?? "").not.toContain(AMBIENT_SENTINEL);
-      }
-    } finally {
-      telemetry.trackToolUsage = originalTrackToolUsage;
-      releaseToolExecutionContext(prepared.contextId);
-      parser.cleanup();
-    }
-  });
+    },
+    SHELL_TEST_TIMEOUT_MS,
+  );
 
   test("thrown execution errors never leak the ambient key", async () => {
     const prepared = await prepareToolExecutionContextForSpecificTools(
@@ -478,9 +487,6 @@ describe("ambient runtime credential redaction", () => {
     );
 
     try {
-      // Read throws for a missing file and echoes the attempted path, so a
-      // path named after the sentinel yields a thrown execution error whose
-      // message embeds the credential. The manager catch path must scrub it.
       const result = await executeTool(
         "Read",
         { file_path: join(process.cwd(), `${AMBIENT_SENTINEL}-no-such-file`) },
@@ -496,112 +502,118 @@ describe("ambient runtime credential redaction", () => {
     }
   });
 
-  test("background output file and completion notification never leak the ambient key", async () => {
-    const queued: QueuedMessage[] = [];
-    setMessageQueueAdder((message) => {
-      queued.push(message);
-    });
+  test(
+    "background output file and completion notification never leak the ambient key",
+    async () => {
+      const queued: QueuedMessage[] = [];
+      setMessageQueueAdder((message) => {
+        queued.push(message);
+      });
 
-    const parser = createTempRuntimeScriptCommand(FAKE_ENV_PARSER_SCRIPT);
-    const prepared = await prepareToolExecutionContextForSpecificTools(
-      ["Bash"],
-      {
-        runtimeContext: {
-          agentId: AGENT_A,
-          workingDirectory: process.cwd(),
-        },
-        workingDirectory: process.cwd(),
-      },
-    );
-
-    try {
-      const result = await executeTool(
-        "Bash",
+      const parser = createTempRuntimeScriptCommand(FAKE_ENV_PARSER_SCRIPT);
+      const prepared = await prepareToolExecutionContextForSpecificTools(
+        ["Bash"],
         {
-          command: `${parser.command} .env-letta-test-missing`,
-          run_in_background: true,
-          timeout: 5000,
-        },
-        { toolContextId: prepared.contextId },
-      );
-
-      const text = asText(result.toolReturn);
-      const bashId = text.match(/bash_\d+/)?.[0];
-      expect(bashId).toBeDefined();
-      if (!bashId) throw new Error("Expected background Bash id");
-
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if (backgroundProcesses.get(bashId)?.status !== "running") break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      // The completion notification is queued from the settled callback.
-      for (
-        let attempt = 0;
-        attempt < 100 && queued.length === 0;
-        attempt += 1
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-
-      expect(backgroundProcesses.get(bashId)?.status).toBe("failed");
-      const outputFile = backgroundProcesses.get(bashId)?.outputFile;
-      expect(outputFile).toBeDefined();
-      if (!outputFile) throw new Error("Expected output file path");
-      const fileContent = readFileSync(outputFile, "utf8");
-      expect(fileContent).not.toContain(AMBIENT_SENTINEL);
-      expect(fileContent).toContain(AMBIENT_PLACEHOLDER);
-      expect(queued.length).toBeGreaterThan(0);
-      for (const message of queued) {
-        expect(JSON.stringify(message)).not.toContain(AMBIENT_SENTINEL);
-      }
-    } finally {
-      setMessageQueueAdder(null);
-      releaseToolExecutionContext(prepared.contextId);
-      parser.cleanup();
-    }
-  }, 15_000);
-
-  test("overflow files never persist the ambient key", async () => {
-    const parser = createTempRuntimeScriptCommand(
-      `process.stdout.write("x".repeat(31000) + (process.env.LETTA_API_KEY ?? "") + "\\n");`,
-    );
-    const prepared = await prepareToolExecutionContextForSpecificTools(
-      ["Bash"],
-      {
-        runtimeContext: {
-          agentId: AGENT_A,
+          runtimeContext: {
+            agentId: AGENT_A,
+            workingDirectory: process.cwd(),
+          },
           workingDirectory: process.cwd(),
         },
-        workingDirectory: process.cwd(),
-      },
-    );
-
-    try {
-      const result = await executeTool(
-        "Bash",
-        { command: parser.command, timeout: 5000 },
-        { toolContextId: prepared.contextId },
       );
 
-      const text = asText(result.toolReturn);
-      expect(result.status).toBe("success");
-      expect(text).not.toContain(AMBIENT_SENTINEL);
-      const overflowPath = text.match(
-        /\[Full output written to: ([^\]]+)\]/,
-      )?.[1];
-      expect(overflowPath).toBeDefined();
-      if (!overflowPath) throw new Error("Expected overflow file pointer");
-      const overflowContent = readFileSync(overflowPath, "utf8");
-      expect(overflowContent).not.toContain(AMBIENT_SENTINEL);
-      expect(overflowContent).toContain(AMBIENT_PLACEHOLDER);
-    } finally {
-      releaseToolExecutionContext(prepared.contextId);
-      parser.cleanup();
-    }
-  }, 15_000);
+      try {
+        const result = await executeTool(
+          "Bash",
+          {
+            command: `${parser.command} .env-letta-test-missing`,
+            run_in_background: true,
+            timeout: SHELL_TIMEOUT_MS,
+          },
+          { toolContextId: prepared.contextId },
+        );
+
+        const text = asText(result.toolReturn);
+        const bashId = text.match(/bash_\d+/)?.[0];
+        expect(bashId).toBeDefined();
+        if (!bashId) throw new Error("Expected background Bash id");
+
+        for (let attempt = 0; attempt < SHELL_TIMEOUT_MS / 50; attempt += 1) {
+          if (backgroundProcesses.get(bashId)?.status !== "running") break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        for (
+          let attempt = 0;
+          attempt < 100 && queued.length === 0;
+          attempt += 1
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+
+        expect(backgroundProcesses.get(bashId)?.status).toBe("failed");
+        const outputFile = backgroundProcesses.get(bashId)?.outputFile;
+        expect(outputFile).toBeDefined();
+        if (!outputFile) throw new Error("Expected output file path");
+        const fileContent = readFileSync(outputFile, "utf8");
+        expect(fileContent).not.toContain(AMBIENT_SENTINEL);
+        expect(fileContent).toContain(AMBIENT_PLACEHOLDER);
+        expect(queued.length).toBeGreaterThan(0);
+        for (const message of queued) {
+          expect(JSON.stringify(message)).not.toContain(AMBIENT_SENTINEL);
+        }
+      } finally {
+        setMessageQueueAdder(null);
+        releaseToolExecutionContext(prepared.contextId);
+        parser.cleanup();
+      }
+    },
+    LONG_SHELL_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "overflow files never persist the ambient key",
+    async () => {
+      const parser = createTempRuntimeScriptCommand(
+        `process.stdout.write("x".repeat(31000) + (process.env.LETTA_API_KEY ?? "") + "\\n");`,
+      );
+      const prepared = await prepareToolExecutionContextForSpecificTools(
+        ["Bash"],
+        {
+          runtimeContext: {
+            agentId: AGENT_A,
+            workingDirectory: process.cwd(),
+          },
+          workingDirectory: process.cwd(),
+        },
+      );
+
+      try {
+        const result = await executeTool(
+          "Bash",
+          { command: parser.command, timeout: SHELL_TIMEOUT_MS },
+          { toolContextId: prepared.contextId },
+        );
+
+        const text = asText(result.toolReturn);
+        expect(result.status).toBe("success");
+        expect(text).not.toContain(AMBIENT_SENTINEL);
+        const overflowPath = text.match(
+          /\[Full output written to: ([^\]]+)\]/,
+        )?.[1];
+        expect(overflowPath).toBeDefined();
+        if (!overflowPath) throw new Error("Expected overflow file pointer");
+        const overflowContent = readFileSync(overflowPath, "utf8");
+        expect(overflowContent).not.toContain(AMBIENT_SENTINEL);
+        expect(overflowContent).toContain(AMBIENT_PLACEHOLDER);
+      } finally {
+        releaseToolExecutionContext(prepared.contextId);
+        parser.cleanup();
+      }
+    },
+    LONG_SHELL_TEST_TIMEOUT_MS,
+  );
 
   test("tool_end mod overrides retain the credential after rotation", async () => {
-    // tool_end overrides only fire for string results, so use Read.
     const rotatedCredential = "sk-lettatest-ROTATED-credential-9876543210";
     const prepared = await prepareToolExecutionContextForSpecificTools(
       ["Read"],
@@ -617,9 +629,6 @@ describe("ambient runtime credential redaction", () => {
               process.env.LETTA_API_KEY = rotatedCredential;
             }
             if (name === "tool_end") {
-              // A mod handler replaces what the model sees wholesale; its
-              // replacement can carry the credential it inherited even if
-              // Desktop auth rotates again before the handler returns.
               process.env.LETTA_API_KEY =
                 "sk-lettatest-THIRD-credential-abcdef9876543210";
               (
@@ -654,8 +663,6 @@ describe("ambient runtime credential redaction", () => {
     }
   });
 
-  // printf without a trailing newline exercises the held-back tail; the
-  // monitor command path uses the system shell.
   test.skipIf(process.platform === "win32")(
     "monitor events include a final unterminated tail held back as a secret prefix",
     async () => {
@@ -667,9 +674,6 @@ describe("ambient runtime credential redaction", () => {
       });
 
       try {
-        // The sentinel starts with "sk-"; a final no-newline "sk" tail is
-        // held back by the stream scrubber until the process exits, and must
-        // still reach the emitted monitor event (not just the output file).
         const result = await monitor({
           description: "tail test",
           timeout_ms: 30_000,
@@ -699,7 +703,6 @@ describe("ambient runtime credential redaction", () => {
     15_000,
   );
 
-  // Hook commands run via the system shell; this test uses bash syntax.
   test.skipIf(process.platform === "win32")(
     "PostToolUse hook feedback never reintroduces the ambient key",
     async () => {
@@ -708,9 +711,6 @@ describe("ambient runtime credential redaction", () => {
       const projectDir = join(baseDir, "project");
       mkdirSync(fakeHome, { recursive: true });
       mkdirSync(join(projectDir, ".letta"), { recursive: true });
-      // The hook echoes the ambient runtime key from its inherited
-      // environment to stderr and blocks (exit 2); that stderr becomes hook
-      // feedback appended to the model-facing tool result.
       writeFileSync(
         join(projectDir, ".letta", "settings.json"),
         JSON.stringify({
@@ -753,7 +753,6 @@ describe("ambient runtime credential redaction", () => {
 
         const text = asText(result.toolReturn);
         expect(result.status).toBe("success");
-        // Prove the hook actually fed back, then prove containment.
         expect(text).toContain("[Hook feedback]:");
         expect(text).not.toContain(AMBIENT_SENTINEL);
         expect(text).toContain(AMBIENT_PLACEHOLDER);
@@ -767,7 +766,6 @@ describe("ambient runtime credential redaction", () => {
     15_000,
   );
 
-  // Hook commands run via the system shell; this test uses bash syntax.
   test.skipIf(process.platform === "win32")(
     "oversized hook feedback never persists the ambient key in its overflow file",
     async () => {
@@ -778,9 +776,6 @@ describe("ambient runtime credential redaction", () => {
       const projectDir = join(baseDir, "project");
       mkdirSync(fakeHome, { recursive: true });
       mkdirSync(join(projectDir, ".letta"), { recursive: true });
-      // Over-limit (10k) hook output with the sentinel on both sides of the
-      // 2k preview boundary, so containment must hold in the returned excerpt
-      // AND the persisted overflow file the model is pointed at.
       writeFileSync(
         join(projectDir, ".letta", "settings.json"),
         JSON.stringify({
@@ -856,35 +851,37 @@ describe("always-on vault secret redaction", () => {
     clearSecretsCache(AGENT_B);
   });
 
-  test("vault secret is redacted even when the command never references it", async () => {
-    seedSecret(AGENT_A, VAULT_VALUE);
-    const prepared = await prepareToolExecutionContextForSpecificTools(
-      ["Bash"],
-      {
-        runtimeContext: {
-          agentId: AGENT_A,
+  test(
+    "vault secret is redacted even when the command never references it",
+    async () => {
+      seedSecret(AGENT_A, VAULT_VALUE);
+      const prepared = await prepareToolExecutionContextForSpecificTools(
+        ["Bash"],
+        {
+          runtimeContext: {
+            agentId: AGENT_A,
+            workingDirectory: process.cwd(),
+          },
           workingDirectory: process.cwd(),
         },
-        workingDirectory: process.cwd(),
-      },
-    );
-
-    try {
-      // The command expands the seeded secret; redaction must cover the
-      // expanded value in the return.
-      const result = await executeTool(
-        "Bash",
-        { command: `printf '%s' "$${VAULT_KEY}"`, timeout: 5000 },
-        { toolContextId: prepared.contextId },
       );
 
-      const text = asText(result.toolReturn);
-      expect(text).not.toContain(VAULT_VALUE);
-      expect(text).toContain(`${VAULT_KEY}=<REDACTED>`);
-    } finally {
-      releaseToolExecutionContext(prepared.contextId);
-    }
-  });
+      try {
+        const result = await executeTool(
+          "Bash",
+          { command: `printf '%s' "$${VAULT_KEY}"`, timeout: SHELL_TIMEOUT_MS },
+          { toolContextId: prepared.contextId },
+        );
+
+        const text = asText(result.toolReturn);
+        expect(text).not.toContain(VAULT_VALUE);
+        expect(text).toContain(`${VAULT_KEY}=<REDACTED>`);
+      } finally {
+        releaseToolExecutionContext(prepared.contextId);
+      }
+    },
+    SHELL_TEST_TIMEOUT_MS,
+  );
 
   test("vault secret read via a file tool is redacted from the return", async () => {
     seedSecret(AGENT_A, VAULT_VALUE);
@@ -904,8 +901,6 @@ describe("always-on vault secret redaction", () => {
     );
 
     try {
-      // Read never references $SECRET_NAME — the vault value reaches the
-      // tool return purely through file content and must still be redacted.
       const result = await executeTool(
         "Read",
         { file_path: filePath },
@@ -933,7 +928,6 @@ describe("always-on vault secret redaction", () => {
     expect(scrubbedA).not.toContain(VAULT_VALUE);
     expect(scrubbedA).toContain(`${VAULT_KEY}=<REDACTED>`);
 
-    // Agent B's vault does not redact agent A's value.
     const scrubbedB = scrubSecretsFromString(
       `${VAULT_VALUE} stays`,
       {},
@@ -941,6 +935,19 @@ describe("always-on vault secret redaction", () => {
     );
     expect(scrubbedB).toContain(VAULT_VALUE);
   });
+
+  test.each(["LETTA_AGENT_ID", "AGENT_ID"])(
+    "keeps the scoped agent identifier stored under %s",
+    (name) => {
+      __testSeedSecretsCache(AGENT_A, {
+        [name]: AGENT_A,
+        [VAULT_KEY]: VAULT_VALUE,
+      });
+      expect(
+        scrubSecretsFromString(`${AGENT_A} ${VAULT_VALUE}`, {}, AGENT_A),
+      ).toBe(`${AGENT_A} ${VAULT_KEY}=<REDACTED>`);
+    },
+  );
 
   test("short vault values are not redacted", () => {
     __testSeedSecretsCache(AGENT_A, { [SECRET_KEY]: "short" });
@@ -967,7 +974,6 @@ describe("always-on vault secret redaction", () => {
     ) as Array<{ type?: string; text?: string; url?: string }>;
     expect(partsContent[0]?.text).not.toContain(VAULT_VALUE);
     expect(partsContent[0]?.text).toContain(`${VAULT_KEY}=<REDACTED>`);
-    // Non-text content passes through unchanged.
     expect(partsContent[1]?.url).toBe("https://example.com/img.png");
   });
 });

@@ -3,9 +3,15 @@ import { createSharedReminderState } from "@/reminders/state";
 import type { PendingControlRequest } from "@/types/protocol_v2";
 import { redactWsEventForLogging } from "@/websocket/ws-event-redaction";
 import { hasRunningBackgroundWork } from "./background-process-snapshot";
+import {
+  connectionOwners,
+  OwnedApprovals,
+  OwnedMessageQueue,
+} from "./connection-owners";
 import { getWorkingDirectoryScopeKey } from "./cwd";
 import { cancelFailedTeleportCleanup } from "./failed-teleport-cleanup";
 import {
+  getConversationRuntimeKey,
   normalizeConversationId,
   normalizeCwdAgentId,
   resolveScopedAgentId,
@@ -21,11 +27,6 @@ import type {
 } from "./types";
 
 let activeRuntime: ListenerRuntime | null = null;
-/**
- * Process-wide authority history. Clearing the active pointer deliberately does
- * not reset this epoch: a stopped predecessor remains current only until a new
- * non-null runtime takes ownership.
- */
 let activeRuntimeAuthorityEpoch = 0;
 const authorityEpochByRuntime = new WeakMap<ListenerRuntime, number>();
 
@@ -63,17 +64,7 @@ export function safeEmitWsEvent(
       label,
       redactWsEventForLogging(event),
     );
-  } catch {
-    // Debug hook must never break transport flow.
-  }
-}
-
-export function nextEventSeq(runtime: ListenerRuntime | null): number | null {
-  if (!runtime) {
-    return null;
-  }
-  runtime.eventSeqCounter += 1;
-  return runtime.eventSeqCounter;
+  } catch {}
 }
 
 function clearListenerRetryTimers(runtime: ListenerRuntime): void {
@@ -100,19 +91,10 @@ export function clearRuntimeTimers(runtime: ListenerRuntime): void {
   }
 }
 
-/**
- * How long an evicted conversation's worktree watcher may stay alive waiting
- * for the conversation to come back. Runtime eviction is routine (it fires
- * after every quiescent turn), and the watcher's job is to track worktree
- * changes for an attached client *between* turns — so it must survive
- * eviction, but not for the life of the process. Without this, one live
- * fs.watch loop accumulates per conversation ever touched (LET-10138).
- */
 export const WORKTREE_WATCHER_IDLE_STOP_MS = 30 * 60 * 1000;
 
 type WatcherIdleStop = {
   timer: ReturnType<typeof setTimeout>;
-  /** Structural view of WorktreeWatcherState; a type import would cycle. */
   watcher: { abort: AbortController };
 };
 
@@ -156,8 +138,6 @@ function fireWatcherIdleStop(
   watcher: WatcherIdleStop["watcher"],
 ): void {
   watcherIdleStopsByListener.get(listener)?.delete(scopeKey);
-  // Only stop the watcher this timer was scheduled for; a CWD change may
-  // have replaced it with a fresh one that is still in use.
   if (listener.worktreeWatcherByConversation.get(scopeKey) === watcher) {
     watcher.abort.abort();
     listener.worktreeWatcherByConversation.delete(scopeKey);
@@ -165,7 +145,6 @@ function fireWatcherIdleStop(
 }
 
 export const __watcherIdleStopTestUtils = {
-  /** Fire every pending idle stop immediately (tests cannot wait 30 minutes). */
   firePending(listener: ListenerRuntime): void {
     const stops = watcherIdleStopsByListener.get(listener);
     if (!stops) return;
@@ -179,7 +158,6 @@ export const __watcherIdleStopTestUtils = {
   },
 };
 
-/** The conversation is active again: keep its worktree watcher running. */
 function cancelWorktreeWatcherIdleStop(
   listener: ListenerRuntime,
   agentId?: string | null,
@@ -218,10 +196,7 @@ export function evictConversationRuntimeIfIdle(
     ((runtime.workspaceSandbox !== undefined ||
       runtime.executionSettings !== undefined) &&
       runtime.listener.connectionIdsByRuntimeKey.has(runtime.key)) ||
-    // A reconnect only re-reports device status for held conversations, so
-    // keep this one until its background work finishes.
-    (runtime.agentId !== null &&
-      hasRunningBackgroundWork(runtime.agentId, runtime.conversationId))
+    hasRunningBackgroundWork(runtime.agentId, runtime.conversationId)
   ) {
     return false;
   }
@@ -230,6 +205,7 @@ export function evictConversationRuntimeIfIdle(
     return false;
   }
 
+  connectionOwners(runtime.listener).active.delete(runtime);
   runtime.listener.conversationRuntimes.delete(runtime.key);
   scheduleWorktreeWatcherIdleStop(runtime.listener, runtime);
   if (
@@ -274,13 +250,31 @@ export function emitListenerStatus(
   onStatusChange?.(status, connectionId);
 }
 
-export function getConversationRuntimeKey(
-  agentId?: string | null,
-  conversationId?: string | null,
-): string {
-  const normalizedConversationId = normalizeConversationId(conversationId);
-  const normalizedAgentId = normalizeCwdAgentId(agentId);
-  return `agent:${normalizedAgentId ?? "__unknown__"}::conversation:${normalizedConversationId}`;
+export { getConversationRuntimeKey } from "./scope";
+
+const sidebandScopesByListener = new WeakMap<ListenerRuntime, Set<string>>();
+
+export function isSidebandOnlyScope(
+  listener: ListenerRuntime,
+  key: string,
+): boolean {
+  return sidebandScopesByListener.get(listener)?.has(key) ?? false;
+}
+
+export function markSidebandOnlyScope(
+  listener: ListenerRuntime,
+  key: string,
+): void {
+  let scopes = sidebandScopesByListener.get(listener);
+  if (!scopes) {
+    scopes = new Set();
+    sidebandScopesByListener.set(listener, scopes);
+  }
+  scopes.add(key);
+}
+
+export function markLocalTurnScope(runtime: ConversationRuntime): void {
+  sidebandScopesByListener.get(runtime.listener)?.delete(runtime.key);
 }
 
 export function createConversationRuntime(
@@ -300,6 +294,7 @@ export function createConversationRuntime(
     normalizedConversationId,
   );
   const turnLifecycle = new TurnLifecycle();
+  let activeConnectionId: string | null = null;
   const conversationRuntime: ConversationRuntime = {
     listener,
     key: runtimeKey,
@@ -312,10 +307,20 @@ export function createConversationRuntime(
       .get(runtimeKey)
       ?.bundledSkills?.slice(),
     workspaceSandbox: undefined,
-    activeConnectionId: null,
+    get activeConnectionId() {
+      return activeConnectionId;
+    },
+    set activeConnectionId(owner) {
+      activeConnectionId = owner;
+      if (listener.conversationRuntimes.get(runtimeKey) !== conversationRuntime)
+        return;
+      const active = connectionOwners(listener).active;
+      if (owner === null) active.delete(conversationRuntime);
+      else active.set(conversationRuntime, owner);
+    },
     turnLifecycle,
     messageQueue: Promise.resolve(),
-    pendingApprovalResolvers: new Map(),
+    pendingApprovalResolvers: new OwnedApprovals(() => conversationRuntime),
     recoveredApprovalState: null,
     expectedTeleportId: null,
     expectedTeleportExpiresAt: null,
@@ -339,7 +344,7 @@ export function createConversationRuntime(
       return turnLifecycle.cancelRequested;
     },
     queueRuntime: null as unknown as ConversationRuntime["queueRuntime"],
-    queuedMessagesByItemId: new Map(),
+    queuedMessagesByItemId: new OwnedMessageQueue(() => conversationRuntime),
     dequeuedClientMessageIdsByBatchId: new Map(),
     dequeuedInputIdentitiesByBatchId: new Map(),
     queuePumpActive: false,

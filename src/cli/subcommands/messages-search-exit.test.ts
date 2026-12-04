@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 
 const projectRoot = resolve(import.meta.dir, "../../..");
 const timestamp = "2026-03-01T10:00:00.000Z";
-const cases = ["sqlite-success", "sqlite-damaged", "legacy"];
+const cases = ["sqlite-success", "sqlite-compact", "sqlite-damaged", "legacy"];
 
 test.each(cases)(
   "local messages search drains and exits: %s",
@@ -18,6 +18,7 @@ test.each(cases)(
     const probe = join(home, "exit-probe.cjs");
     const indexPath = join(storage, "search-index", "messages.sqlite");
     const damaged = "synthetic damaged index ".repeat(200);
+    const messageText = `路由器 routeralpha ${"word ".repeat(110).trimEnd()}`;
     await mkdir(conversation, { recursive: true });
     await writeFile(
       join(storage, "runtime-config.json"),
@@ -53,7 +54,7 @@ test.each(cases)(
           id: "ui-search-exit",
           role: "user",
           timestamp: Date.parse(timestamp),
-          content: [{ type: "text", text: "路由器 routeralpha" }],
+          content: [{ type: "text", text: messageText }],
           metadata: { created_at: timestamp },
         },
       })}\n`,
@@ -84,6 +85,7 @@ test.each(cases)(
         "--all-agents",
         "--query",
         "routeralpha",
+        ...(scenario === "sqlite-compact" ? ["--compact"] : []),
       ],
       {
         cwd: projectRoot,
@@ -124,7 +126,10 @@ test.each(cases)(
         const result = JSON.parse(stdout);
         expect(result).toHaveLength(1);
         expect(result[0].message_id).toBe("ui-search-exit");
-        expect(existsSync(indexPath)).toBe(scenario === "sqlite-success");
+        if (scenario === "sqlite-compact") {
+          expect(result[0].content).toBe(`${messageText.slice(0, 499)}…`);
+        }
+        expect(existsSync(indexPath)).toBe(scenario !== "legacy");
       }
     } finally {
       clearTimeout(timeout);

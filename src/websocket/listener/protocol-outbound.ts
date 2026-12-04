@@ -1,9 +1,6 @@
-import type { MessageCreate } from "@letta-ai/letta-client/resources/agents/agents";
 import { getScopedMemoryFilesystemRoot } from "@/agent/memory-filesystem";
-import { getSubagents } from "@/agent/subagent-state";
 import { getReflectionSettings } from "@/cli/helpers/memory-reminder";
 import { getSystemPromptDoctorState } from "@/cli/helpers/system-prompt-warning";
-import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from "@/constants";
 import { experimentManager } from "@/experiments/manager";
 import { permissionMode } from "@/permissions/mode";
 import type { DequeuedBatch } from "@/queue/queue-runtime";
@@ -14,8 +11,6 @@ import type {
   LoopState,
   LoopStatusUpdateMessage,
   ModCommandInfo,
-  QueueMessage,
-  QueueUpdateMessage,
   RetryMessage,
   RuntimeScope,
   StatusMessage,
@@ -26,19 +21,21 @@ import type {
   SubagentStateUpdateMessage,
   WsProtocolMessage,
 } from "@/types/protocol_v2";
-import type { QueueRemovalTransition } from "@/types/queue-update-protocol";
-import { debugLog, debugWarn } from "@/utils/debug";
-import { buildBackgroundProcessSnapshot } from "./background-process-snapshot";
+import { debugWarn } from "@/utils/debug";
 import {
-  nextListenerConnectionEventSeq,
+  buildBackgroundProcessSnapshot,
+  countNonPersistentMonitors,
+} from "./background-process-snapshot";
+import {
   resolveListenerConnectionTargets,
   TO_SUBSCRIBERS,
   toListenerConnection,
 } from "./connection";
-import { SYSTEM_REMINDER_RE } from "./constants";
-import { getConversationWorkingDirectory, getExportedCwdMap } from "./cwd";
+import { getExportedCwdMap, getProjectedWorkingDirectory } from "./cwd";
+import { dequeuedDisplayContent } from "./dequeued-display-content";
 import { deviceGitContextCache } from "./device-git-context";
 import {
+  invalidateDeviceStatus,
   recordDeviceStatus,
   shouldEmitDeviceStatus,
 } from "./device-status-cache";
@@ -57,43 +54,42 @@ import {
   isStreamChannelMessage,
 } from "./protocol-outbound-routing";
 import {
+  buildProtocolWirePayload,
+  createWireResyncNotice,
+  type OutboundProtocolMessage,
+} from "./protocol-wire-payload";
+import {
   getConversationRuntime,
   getPendingControlRequests,
   hasInterruptedCacheForScope,
   safeEmitWsEvent,
 } from "./runtime";
 import {
+  getListenerRuntime,
+  getScopeForRuntime,
+  type PartialRuntimeScope,
+  type RuntimeCarrier,
   resolveRuntimeScope,
   resolveScopedAgentId,
   resolveScopedConversationId,
 } from "./scope";
 import { notifyStreamObservers } from "./stream-observers";
-import { shouldEmitSubagentSnapshot } from "./subagent-state-cache";
+import {
+  projectSubagents,
+  shouldEmitSubagentSnapshot,
+} from "./subagent-state-cache";
 import { isListenerTransportOpen, type ListenerTransport } from "./transport";
 import { buildTurnCorrelationSnapshot } from "./turn-correlation";
 import type {
-  ConversationRuntime,
   IncomingMessage,
+  ListenerConnectionState,
   ListenerMessageRouting,
   ListenerRuntime,
 } from "./types";
+import { encodeWireJson, sendWirePayload, wireScopeKey } from "./wire-payload";
 
-type RuntimeCarrier = ListenerRuntime | ConversationRuntime | null;
-type PartialRuntimeScope = {
-  agent_id?: string | null;
-  conversation_id?: string | null;
-};
-
-/**
- * Frozen copy of the supported commands list. Avoids allocating it for every
- * device-status update. (LET-8948)
- */
 const FROZEN_SUPPORTED_COMMANDS: string[] = [...SUPPORTED_REMOTE_COMMANDS];
 
-/**
- * Mod-contributed commands for the device status, omitted entirely when no mods
- * register commands so the common case adds no field.
- */
 function buildModCommandsField(
   listener: ListenerRuntime,
   agentId?: string | null,
@@ -103,37 +99,6 @@ function buildModCommandsField(
   const modCommands = listListenerModCommands(listener, agentId);
   return modCommands.length > 0 ? { mod_commands: modCommands } : {};
 }
-function getProtocolPerfKey(
-  message: Omit<
-    WsProtocolMessage,
-    "runtime" | "event_seq" | "emitted_at" | "idempotency_key"
-  >,
-): string {
-  if (message.type === "stream_delta" && "delta" in message) {
-    const delta = message.delta as { message_type?: unknown };
-    return `${message.type}:${String(delta.message_type ?? "unknown")}`;
-  }
-  return message.type;
-}
-
-function getListenerRuntime(runtime: RuntimeCarrier): ListenerRuntime | null {
-  if (!runtime) return null;
-  return "listener" in runtime ? runtime.listener : runtime;
-}
-
-function getScopeForRuntime(
-  runtime: RuntimeCarrier,
-  scope?: PartialRuntimeScope,
-): PartialRuntimeScope {
-  if (runtime && "listener" in runtime) {
-    return {
-      agent_id: scope && "agent_id" in scope ? scope.agent_id : runtime.agentId,
-      conversation_id: scope?.conversation_id ?? runtime.conversationId,
-    };
-  }
-  return scope ?? {};
-}
-
 function getDeviceStatusWorkingDirectory(
   runtime: RuntimeCarrier,
   params?: PartialRuntimeScope,
@@ -150,11 +115,20 @@ function getDeviceStatusWorkingDirectory(
   );
   return (
     conversationRuntime?.activeWorkingDirectory ??
-    getConversationWorkingDirectory(
+    getProjectedWorkingDirectory(
       listener,
       resolveScopedAgentId(listener, scope),
       resolveScopedConversationId(listener, scope),
     )
+  );
+}
+
+export function readDeviceGitContext(
+  runtime: RuntimeCarrier,
+  scope?: PartialRuntimeScope,
+) {
+  return deviceGitContextCache.read(
+    getDeviceStatusWorkingDirectory(runtime, scope),
   );
 }
 
@@ -181,6 +155,7 @@ export function buildDeviceStatus(
     agent_id?: string | null;
     conversation_id?: string | null;
   },
+  audience?: ListenerTransport,
 ): DeviceStatus {
   const listener = getListenerRuntime(runtime);
   if (!listener) {
@@ -224,7 +199,7 @@ export function buildDeviceStatus(
   const interruptedCacheActive = hasInterruptedCacheForScope(listener, scope);
   const resolvedCwd =
     conversationRuntime?.activeWorkingDirectory ??
-    getConversationWorkingDirectory(listener, agentId, conversationId);
+    getProjectedWorkingDirectory(listener, agentId, conversationId);
   const reflectionSettings = (() => {
     if (!agentId) {
       return null;
@@ -238,7 +213,11 @@ export function buildDeviceStatus(
   const systemPromptDoctorState = agentId
     ? getSystemPromptDoctorState(agentId)
     : null;
-  const transport = listener.transport ?? listener.socket;
+  const transport = audience ?? listener.transport ?? listener.socket;
+  const backgroundProcesses = buildBackgroundProcessSnapshot(
+    agentId,
+    conversationId,
+  );
   return {
     current_connection_id: listener.connectionId,
     connection_name: listener.connectionName,
@@ -251,10 +230,9 @@ export function buildDeviceStatus(
     ...buildDeviceToolsetStatus(agentId, conversationId, conversationRuntime),
     current_loaded_tools: conversationRuntime?.currentLoadedTools ?? [],
     current_available_skills: conversationRuntime?.currentAvailableSkills ?? [],
-    background_processes: buildBackgroundProcessSnapshot(
-      agentId,
-      conversationId,
-    ),
+    background_processes: backgroundProcesses,
+    active_non_persistent_monitor_count:
+      countNonPersistentMonitors(backgroundProcesses),
     pending_control_requests: interruptedCacheActive
       ? []
       : getPendingControlRequests(listener, scope),
@@ -325,48 +303,12 @@ export function buildLoopStatus(
       scopedAgentId,
       scopedConversationId,
     ),
-    // Gate on the *reported* status so downgrades (interrupted cache) also clear
-    // the executing set and stale state never leaks into non-executing frames.
     executing_tool_call_ids:
       status === "EXECUTING_CLIENT_SIDE_TOOL" && conversationRuntime
         ? [...conversationRuntime.turnLifecycle.executingToolCallIds]
         : [],
   };
 }
-export function buildQueueSnapshot(
-  runtime: RuntimeCarrier,
-  params?: {
-    agent_id?: string | null;
-    conversation_id?: string | null;
-  },
-): QueueMessage[] {
-  const listener = getListenerRuntime(runtime);
-  if (!listener) {
-    return [];
-  }
-  const scope = getScopeForRuntime(runtime, params);
-  const conversationRuntime = getConversationRuntime(
-    listener,
-    resolveScopedAgentId(listener, scope),
-    resolveScopedConversationId(listener, scope),
-  );
-  return (conversationRuntime?.queueRuntime.items ?? []).map((item) => ({
-    id: item.id,
-    client_message_id: item.clientMessageId ?? `cm-${item.id}`,
-    kind: item.kind,
-    source: item.source,
-    content: item.kind === "message" ? item.content : item.text,
-    enqueued_at: new Date(item.enqueuedAt).toISOString(),
-    ...(item.paused ? { paused: true } : {}),
-  }));
-}
-
-type OutboundProtocolMessage = WsProtocolMessage extends infer TMessage
-  ? TMessage extends WsProtocolMessage
-    ? Omit<TMessage, "runtime" | "event_seq" | "emitted_at" | "idempotency_key">
-    : never
-  : never;
-
 export { createLifecycleMessageBase } from "./lifecycle-message";
 export type { OutboundMessageDelivery } from "./outbound-delivery";
 
@@ -382,7 +324,13 @@ export function emitProtocolV2Message(
     | undefined,
   routing: ListenerMessageRouting,
   notifyObservers = true,
-  envelope?: { idempotencyKey?: string },
+  envelope?: {
+    idempotencyKey?: string;
+    ready?: Promise<boolean | void>;
+    claim?: () => boolean;
+    resyncNotice?: boolean;
+    displayEcho?: boolean;
+  },
 ): OutboundMessageDelivery {
   const listener = getListenerRuntime(runtime);
   const runtimeScope = resolveRuntimeScope(
@@ -404,8 +352,33 @@ export function emitProtocolV2Message(
       ),
     );
   if (!runtimeScope) return delivery([]);
-  if (notifyObservers) notifyStreamObservers(listener, message, runtimeScope);
+  const observe = () => {
+    if (notifyObservers) notifyStreamObservers(listener, message, runtimeScope);
+    notifyObservers = false;
+  };
+  if (!envelope?.claim && !envelope?.ready) observe();
   const frameClass = classifyOutboundFrame(message);
+  const resyncOnOverflow =
+    frameClass === "critical" &&
+    !envelope?.resyncNotice &&
+    !envelope?.displayEcho;
+  const failScope = (
+    reason: "capacity" | "gate",
+    connection?: ListenerConnectionState | null,
+  ): void => {
+    if (connection && listener?.connections.get(connection.id) !== connection)
+      return;
+    invalidateDeviceStatus(connection?.writer ?? socket, runtimeScope);
+    emitProtocolV2Message(
+      socket,
+      runtime,
+      createWireResyncNotice(listener, runtimeScope, reason),
+      runtimeScope,
+      connection ? toListenerConnection(connection.id) : routing,
+      false,
+      { resyncNotice: true },
+    );
+  };
   const targets = resolveListenerConnectionTargets({
     runtime: listener,
     origin: socket,
@@ -414,54 +387,67 @@ export function emitProtocolV2Message(
     streamMessage: isStreamChannelMessage(message.type),
   });
   const receipts: OutboundMessageDelivery["receipts"] = [];
+  let body: string;
+  try {
+    body = encodeWireJson({ ...message, runtime: runtimeScope }).slice(0, -1);
+  } catch (error) {
+    debugWarn("Listen V2", `Cannot encode ${message.type}`, error);
+    for (const { connection } of targets) {
+      if (resyncOnOverflow) failScope("capacity", connection);
+      receipts.push({
+        connectionId: connection?.id ?? null,
+        generation: connection ?? undefined,
+        settlement: Promise.resolve("dropped"),
+        cancel() {},
+      });
+    }
+    return delivery(receipts);
+  }
+  const scopeKey = wireScopeKey(runtimeScope);
+  const bytes =
+    Buffer.byteLength(body) +
+    160 +
+    Buffer.byteLength(envelope?.idempotencyKey ?? "");
   for (const { connection, transport: targetSocket } of targets) {
     if (!isListenerTransportOpen(targetSocket)) continue;
     const receipt = enqueueOutboundFrame(targetSocket, {
       typeLabel: message.type,
       frameClass,
-      ...(frameClass === "status"
-        ? {
-            coalesceKey: `${message.type}:${runtimeScope.agent_id ?? ""}:${runtimeScope.conversation_id ?? ""}`,
-          }
-        : {}),
+      scope: scopeKey,
+      bytes,
+      ready: envelope?.ready,
+      failure: envelope?.resyncNotice,
+      control:
+        envelope?.resyncNotice === true ||
+        !isStreamChannelMessage(message.type) ||
+        (message.type === "update_queue" && frameClass === "critical"),
+      coalesceKey:
+        frameClass === "status"
+          ? JSON.stringify([message.type, routing])
+          : undefined,
       build: () => {
-        const eventSeq = nextListenerConnectionEventSeq(connection, listener);
-        if (eventSeq === null) return null;
-        const outbound: WsProtocolMessage = {
-          ...message,
-          runtime: runtimeScope,
-          event_seq: eventSeq,
-          emitted_at: new Date().toISOString(),
-          idempotency_key:
-            envelope?.idempotencyKey ??
-            `${message.type}:${eventSeq}:${crypto.randomUUID()}`,
-        } as WsProtocolMessage;
-        let payload: string;
-        try {
-          payload = JSON.stringify(outbound);
-        } catch (error) {
-          debugWarn(
-            "Listen V2",
-            `Failed to emit ${message.type} (seq=${eventSeq})`,
-            error,
-          );
-          safeEmitWsEvent("send", "lifecycle", {
-            type: "_ws_send_error",
-            message_type: message.type,
-            event_seq: eventSeq,
-            error: error instanceof Error ? error.message : String(error),
-          });
+        if (
+          !listener ||
+          (connection && listener.connections.get(connection.id) !== connection)
+        )
           return null;
-        }
-        return {
-          payload,
-          perfKey: getProtocolPerfKey(message),
-          onSent: () => {
-            debugLog("Listen V2", `Emitting ${message.type} (seq=${eventSeq})`);
-            safeEmitWsEvent("send", "protocol", outbound);
-          },
-        };
+        if (envelope?.claim && !envelope.claim()) return null;
+        observe();
+        return buildProtocolWirePayload(
+          message,
+          runtimeScope,
+          listener,
+          targetSocket,
+          body,
+          envelope?.idempotencyKey,
+        );
       },
+      onGateRejected: envelope?.ready
+        ? () => failScope("gate", connection)
+        : undefined,
+      onOverflow: resyncOnOverflow
+        ? () => failScope("capacity", connection)
+        : undefined,
       onSendError: (error) => {
         debugWarn("Listen V2", `Failed to emit ${message.type}`, error);
         safeEmitWsEvent("send", "lifecycle", {
@@ -471,7 +457,11 @@ export function emitProtocolV2Message(
         });
       },
     });
-    receipts.push({ connectionId: connection?.id ?? null, ...receipt });
+    receipts.push({
+      connectionId: connection?.id ?? null,
+      generation: connection ?? undefined,
+      ...receipt,
+    });
   }
   return delivery(receipts);
 }
@@ -480,18 +470,26 @@ export function broadcastServiceProtocolMessage(
   runtime: ListenerRuntime,
   message: WsProtocolMessage,
 ): void {
-  const payload = JSON.stringify(message);
+  if (!runtime.connections.size) return;
+  const onError = (error: unknown) =>
+    trackBoundaryError({
+      context: "listener_service_event_broadcast",
+      errorType: "listener_service_event_send_failed",
+      error,
+    });
+  let payload: string;
+  try {
+    payload = encodeWireJson(message);
+  } catch (error) {
+    onError(error);
+    return;
+  }
   for (const connection of runtime.connections.values()) {
-    if (!isListenerTransportOpen(connection.writer)) continue;
-    try {
-      connection.writer.send(payload);
-    } catch (error) {
-      trackBoundaryError({
-        context: "listener_service_event_broadcast",
-        errorType: "listener_service_event_send_failed",
-        error,
+    if (isListenerTransportOpen(connection.writer))
+      sendWirePayload(connection.writer, payload, message.type, {
+        scope: "runtime" in message ? message.runtime : undefined,
+        onError,
       });
-    }
   }
 }
 
@@ -501,7 +499,7 @@ export function emitDeviceStatusUpdate(
   scope?: PartialRuntimeScope,
   routing: ListenerMessageRouting = TO_SUBSCRIBERS,
 ): void {
-  const deviceStatus = buildDeviceStatus(runtime, scope);
+  const deviceStatus = buildDeviceStatus(runtime, scope, socket);
   recordDeviceStatus(socket, getScopeForRuntime(runtime, scope), deviceStatus);
   const message: Omit<
     DeviceStatusUpdateMessage,
@@ -556,112 +554,8 @@ export function emitDeviceStatusIfOpen(
   const listener = getListenerRuntime(runtime);
   const transport = listener?.transport ?? listener?.socket;
   if (transport && isListenerTransportOpen(transport)) {
-    emitDeviceStatusUpdate(transport, runtime, scope);
+    emitDeviceStatusUpdateIfChanged(transport, runtime, scope);
   }
-}
-
-export function emitQueueUpdate(
-  socket: ListenerTransport,
-  runtime: RuntimeCarrier,
-  scope?: {
-    agent_id?: string | null;
-    conversation_id?: string | null;
-  },
-  routing: ListenerMessageRouting = TO_SUBSCRIBERS,
-  removed: readonly QueueRemovalTransition[] = [],
-): void {
-  const listener = getListenerRuntime(runtime);
-  if (!listener) {
-    return;
-  }
-  const resolvedScope = getScopeForRuntime(runtime, scope);
-  const message: Omit<
-    QueueUpdateMessage,
-    "runtime" | "event_seq" | "emitted_at" | "idempotency_key"
-  > = {
-    type: "update_queue",
-    queue: buildQueueSnapshot(runtime, resolvedScope),
-    removed: [...removed],
-  };
-  emitProtocolV2Message(socket, runtime, message, resolvedScope, routing);
-}
-
-function isTextContentPart(
-  part: unknown,
-): part is { type: "text"; text: string } {
-  return (
-    !!part &&
-    typeof part === "object" &&
-    "type" in part &&
-    (part as { type: unknown }).type === "text" &&
-    "text" in part &&
-    typeof (part as { text: unknown }).text === "string"
-  );
-}
-
-export function isSystemReminderPart(part: unknown): boolean {
-  if (!isTextContentPart(part)) return false;
-  const trimmed = part.text.trim();
-  return (
-    trimmed.startsWith(SYSTEM_REMINDER_OPEN) &&
-    trimmed.endsWith(SYSTEM_REMINDER_CLOSE)
-  );
-}
-
-function unwrapSystemReminderText(text: string): string | null {
-  const trimmed = text.trim();
-  if (
-    trimmed.startsWith(SYSTEM_REMINDER_OPEN) &&
-    trimmed.endsWith(SYSTEM_REMINDER_CLOSE)
-  ) {
-    return trimmed
-      .slice(SYSTEM_REMINDER_OPEN.length, -SYSTEM_REMINDER_CLOSE.length)
-      .trim();
-  }
-  return null;
-}
-
-function formatCronPromptForDisplay(text: string): string {
-  const unwrapped = unwrapSystemReminderText(text) ?? text.trim();
-  const lines = unwrapped.split(/\r?\n/);
-  if (lines[1]?.startsWith("Description: ")) {
-    lines.splice(1, 1);
-  }
-  return lines.join("\n").trim();
-}
-
-function getCronPromptDisplayForText(
-  text: string,
-  batch: DequeuedBatch,
-): string | null {
-  for (const item of batch.items) {
-    if (item.kind !== "cron_prompt") {
-      continue;
-    }
-    if (text === item.text || text.trim() === item.text.trim()) {
-      return formatCronPromptForDisplay(item.text);
-    }
-  }
-  return null;
-}
-
-function replaceCronPromptsForDisplay(
-  text: string,
-  batch: DequeuedBatch,
-): string {
-  let displayText = text;
-  for (const item of batch.items) {
-    if (item.kind !== "cron_prompt") {
-      continue;
-    }
-    const display = formatCronPromptForDisplay(item.text);
-    if (displayText.trim() === item.text.trim()) {
-      displayText = display;
-      continue;
-    }
-    displayText = displayText.split(item.text).join(display);
-  }
-  return displayText;
 }
 
 export function emitDequeuedUserMessage(
@@ -670,7 +564,6 @@ export function emitDequeuedUserMessage(
   incoming: IncomingMessage,
   batch: DequeuedBatch,
 ): void {
-  // Mod-only continuations do not render optimistic user messages.
   if (
     batch.items.length > 0 &&
     batch.items.every((item) => item.kind === "mod_continue")
@@ -680,71 +573,37 @@ export function emitDequeuedUserMessage(
 
   for (const payload of incoming.messages) {
     if (!("content" in payload) || payload.role !== "user") continue;
-    const rawContent = payload.content;
-    let content: MessageCreate["content"];
-
-    if (typeof rawContent === "string") {
-      content = replaceCronPromptsForDisplay(rawContent, batch)
-        .replace(SYSTEM_REMINDER_RE, "")
-        .trim();
-    } else if (Array.isArray(rawContent)) {
-      content = rawContent.flatMap((part) => {
-        if (isTextContentPart(part)) {
-          const cronDisplay = getCronPromptDisplayForText(part.text, batch);
-          if (cronDisplay !== null) {
-            return [{ ...part, text: cronDisplay }];
-          }
-        }
-        return isSystemReminderPart(part) ? [] : [part];
-      }) as MessageCreate["content"];
-    } else {
-      continue;
-    }
-
-    const hasContent =
-      typeof content === "string"
-        ? content.length > 0
-        : Array.isArray(content) && content.length > 0;
-    if (!hasContent) continue;
-    // The outgoing request shares this payload; retain the echo's identity.
+    const content = dequeuedDisplayContent(payload.content, batch);
+    if (content === undefined) continue;
     payload.otid ??= payload.client_message_id ?? crypto.randomUUID();
     const otid = payload.otid;
 
-    emitCanonicalMessageDelta(
+    emitProtocolV2Message(
       socket,
       runtime,
       {
-        type: "message",
-        id: `user-msg-${crypto.randomUUID()}`,
-        date: new Date().toISOString(),
-        message_type: "user_message",
-        content,
-        otid,
-        created_by_id:
-          payload.attribution === undefined
-            ? incoming.actingUserId
-            : payload.attribution.acting_user_id,
-      } as StreamDelta,
+        type: "stream_delta",
+        delta: {
+          type: "message",
+          id: `user-msg-${crypto.randomUUID()}`,
+          date: new Date().toISOString(),
+          message_type: "user_message",
+          content,
+          otid,
+          created_by_id:
+            payload.attribution === undefined
+              ? incoming.actingUserId
+              : payload.attribution.acting_user_id,
+        } as StreamDelta,
+      },
       {
         agent_id: incoming.agentId,
         conversation_id: incoming.conversationId,
       },
+      TO_SUBSCRIBERS,
+      true,
+      { displayEcho: true },
     );
-  }
-}
-
-export function emitQueueUpdateIfOpen(
-  runtime: RuntimeCarrier,
-  scope?: {
-    agent_id?: string | null;
-    conversation_id?: string | null;
-  },
-  removed: readonly QueueRemovalTransition[] = [],
-): void {
-  const listener = getListenerRuntime(runtime);
-  const transport = listener?.transport ?? listener?.socket;
-  if (transport && isListenerTransportOpen(transport)) {
-    emitQueueUpdate(transport, runtime, scope, TO_SUBSCRIBERS, removed);
   }
 }
 
@@ -756,7 +615,7 @@ export function emitDeviceStatusUpdateIfChanged(
   routing: ListenerMessageRouting = TO_SUBSCRIBERS,
 ): boolean {
   const resolvedScope = getScopeForRuntime(runtime, scope);
-  const deviceStatus = buildDeviceStatus(runtime, resolvedScope);
+  const deviceStatus = buildDeviceStatus(runtime, resolvedScope, socket);
   if (
     !shouldEmitDeviceStatus(socket, resolvedScope, deviceStatus, options?.force)
   ) {
@@ -772,31 +631,6 @@ export function emitDeviceStatusUpdateIfChanged(
   emitProtocolV2Message(socket, runtime, message, resolvedScope, routing);
   return true;
 }
-
-export function emitStateSync(
-  socket: ListenerTransport,
-  runtime: RuntimeCarrier,
-  scope: RuntimeScope<string | null>,
-  options?: {
-    forceDeviceStatus?: boolean;
-    routing?: ListenerMessageRouting;
-  },
-): void {
-  const routing = options?.routing ?? TO_SUBSCRIBERS;
-  emitDeviceStatusUpdateIfChanged(
-    socket,
-    runtime,
-    scope,
-    options?.forceDeviceStatus ? { force: true } : undefined,
-    routing,
-  );
-
-  emitLoopStatusUpdate(socket, runtime, scope, routing);
-  emitQueueUpdate(socket, runtime, scope, routing);
-  emitSubagentStateUpdate(socket, runtime, scope, routing);
-}
-
-// Subagent state
 
 function resolveSubagentScopeForSnapshot(
   runtime: RuntimeCarrier,
@@ -818,52 +652,7 @@ export function buildSubagentSnapshot(
 ): SubagentSnapshot[] {
   const runtimeScope = resolveSubagentScopeForSnapshot(runtime, scope);
 
-  return getSubagents()
-    .filter((a) => {
-      // Include every status so the web UI gets the final state, tool calls
-      // and agent URL before the subagent is cleaned up from the store.
-      if (a.silent && a.isBackground !== true) {
-        return false;
-      }
-
-      if (!runtimeScope) {
-        return true;
-      }
-
-      // Scope listener-mode snapshots to the launching parent runtime so
-      // reflection/task state does not bleed across agent/conversation tabs.
-      if (!a.parentAgentId || a.parentAgentId !== runtimeScope.agent_id) {
-        return false;
-      }
-      const parentConversationId = a.parentConversationId ?? "default";
-      return parentConversationId === runtimeScope.conversation_id;
-    })
-    .map((a) => ({
-      subagent_id: a.id,
-      subagent_type: a.type,
-      description: a.description,
-      prompt: a.prompt,
-      status: a.status,
-      agent_url: a.agentURL,
-      agent_id: a.agentId ?? null,
-      conversation_id: a.conversationId ?? null,
-      super_run_id: a.superRunId,
-      model: a.model,
-      is_background: a.isBackground,
-      claims_parent_runtime: a.claimsParentRuntime,
-      silent: a.silent,
-      tool_call_id: a.toolCallId,
-      parent_agent_id: a.parentAgentId,
-      parent_conversation_id: a.parentConversationId,
-      start_time: a.startTime,
-      tool_calls: a.toolCalls,
-      ...(a.progressTexts?.length ? { progress_texts: a.progressTexts } : {}),
-      ...(a.eventSeq !== undefined ? { event_seq: a.eventSeq } : {}),
-      total_tokens: a.totalTokens,
-      duration_ms: a.durationMs,
-      error: a.error,
-      ...(a.result !== undefined ? { result: a.result } : {}),
-    }));
+  return projectSubagents(runtimeScope);
 }
 
 export function emitSubagentStateUpdate(
@@ -878,7 +667,11 @@ export function emitSubagentStateUpdate(
 ): void {
   const subagents = buildSubagentSnapshot(runtime, scope);
   const cacheScope = resolveSubagentScopeForSnapshot(runtime, scope);
-  const cacheOwner = getListenerRuntime(runtime) ?? socket;
+  const cacheOwner =
+    routing.type === "ToConnection"
+      ? (getListenerRuntime(runtime)?.connections.get(routing.connectionId) ??
+        socket)
+      : (getListenerRuntime(runtime) ?? socket);
   if (!shouldEmitSubagentSnapshot(cacheOwner, cacheScope, subagents, options))
     return;
   const message: Omit<

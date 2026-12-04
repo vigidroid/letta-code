@@ -5,6 +5,7 @@ import {
   registerSubagent,
   updateSubagent,
 } from "@/agent/subagent-state";
+import { formatScheduledTaskPrompt } from "@/cron/scheduled-task-prompt";
 import type { DequeuedBatch } from "@/queue/queue-runtime";
 import {
   backgroundProcesses,
@@ -195,77 +196,57 @@ describe("emitProtocolV2Message backpressure", () => {
     expect(original.sentPayloads).toEqual([]);
   });
 
-  test("never sheds stream deltas that snapshots cannot replay", () => {
-    const { runtime, socket } = createRuntime();
-    socket.bufferedAmount = OUTBOUND_QUEUE_LIMITS.HIGH_WATERMARK_BUFFERED_BYTES;
-
-    for (let i = 0; i <= OUTBOUND_QUEUE_LIMITS.MAX_QUEUED_FRAMES; i += 1) {
-      emitProtocolV2Message(
-        socket as never,
-        runtime,
-        {
-          type: "stream_delta",
-          delta: {
-            message_type: "assistant_message",
-            content: `delta-${i}`,
-          },
-        } as never,
-        undefined,
-        TO_SUBSCRIBERS,
+  test.each(["future_protocol_message", "stream_delta", "update_queue"])(
+    "preserves admitted %s frames and reports scoped overflow",
+    async (type) => {
+      const { runtime, socket } = createRuntime();
+      socket.bufferedAmount =
+        OUTBOUND_QUEUE_LIMITS.HIGH_WATERMARK_BUFFERED_BYTES;
+      const receipts = [];
+      for (let i = 0; i < OUTBOUND_QUEUE_LIMITS.MAX_QUEUED_FRAMES + 16; i++) {
+        const delivery = emitProtocolV2Message(
+          socket as never,
+          runtime,
+          {
+            type,
+            i,
+            ...(type === "stream_delta"
+              ? {
+                  delta: {
+                    message_type: "assistant_message",
+                    content: String(i),
+                  },
+                }
+              : {}),
+            ...(type === "update_queue"
+              ? {
+                  queue: [],
+                  removed: [
+                    { client_message_id: String(i), disposition: "dequeued" },
+                  ],
+                }
+              : {}),
+          } as never,
+          undefined,
+          TO_SUBSCRIBERS,
+        );
+        receipts.push(delivery.receipts[0]!.settlement);
+      }
+      socket.bufferedAmount = 0;
+      const settled = await Promise.all(receipts);
+      expect(settled).toContain("dropped");
+      const delivered = socket.sentPayloads
+        .map((x) => JSON.parse(x))
+        .filter((x) => x.i !== undefined);
+      expect(delivered.map((x) => x.i)).toEqual(
+        settled.flatMap((x, i) => (x === "sent" ? [i] : [])),
       );
-    }
-
-    expect(socket.terminated).toBe(true);
-    expect(socket.sentPayloads).toEqual([]);
-  });
-
-  test("treats future protocol frame types as lossless by default", () => {
-    const { runtime, socket } = createRuntime();
-    socket.bufferedAmount = OUTBOUND_QUEUE_LIMITS.HIGH_WATERMARK_BUFFERED_BYTES;
-
-    for (let i = 0; i <= OUTBOUND_QUEUE_LIMITS.MAX_QUEUED_FRAMES; i += 1) {
-      emitProtocolV2Message(
-        socket as never,
-        runtime,
-        {
-          type: "future_protocol_message",
-          content: `frame-${i}`,
-        } as never,
-        undefined,
-        TO_SUBSCRIBERS,
+      expect(delivered.length).toBeGreaterThanOrEqual(
+        OUTBOUND_QUEUE_LIMITS.MAX_QUEUED_FRAMES,
       );
-    }
-
-    expect(socket.terminated).toBe(true);
-    expect(socket.sentPayloads).toEqual([]);
-  });
-
-  test("never coalesces queue removal transitions", () => {
-    const { runtime, socket } = createRuntime();
-    socket.bufferedAmount = OUTBOUND_QUEUE_LIMITS.HIGH_WATERMARK_BUFFERED_BYTES;
-
-    for (let i = 0; i <= OUTBOUND_QUEUE_LIMITS.MAX_QUEUED_FRAMES; i += 1) {
-      emitProtocolV2Message(
-        socket as never,
-        runtime,
-        {
-          type: "update_queue",
-          queue: [],
-          removed: [
-            {
-              client_message_id: `cm-${i}`,
-              disposition: "dequeued",
-            },
-          ],
-        },
-        undefined,
-        TO_SUBSCRIBERS,
-      );
-    }
-
-    expect(socket.terminated).toBe(true);
-    expect(socket.sentPayloads).toEqual([]);
-  });
+      expect(socket.terminated).toBe(false);
+    },
+  );
 });
 
 describe("emitProtocolV2Message connection routing", () => {
@@ -726,6 +707,55 @@ describe("emitDequeuedUserMessage", () => {
     );
     expect(JSON.stringify(userDelta.content)).not.toContain("Description:");
   });
+
+  test.each(["string", "parts"])(
+    "keeps a scheduled fire visible in %s content without queue metadata",
+    (shape) => {
+      const { runtime, socket } = createRuntime();
+      const time = new Date("2026-01-01T00:00:00Z");
+      const scheduled = formatScheduledTaskPrompt({
+        name: "Daily status",
+        timezone: "UTC",
+        scheduledFor: time,
+        currentTime: time,
+        recurrence: { type: "one-off" },
+        prompt: "Summarize open items.",
+      });
+      const reminder = "<system-reminder>Private context</system-reminder>";
+      const incoming = {
+        type: "message",
+        agentId: "agent-1",
+        conversationId: "conv-1",
+        messages: [
+          {
+            role: "user",
+            content:
+              shape === "string"
+                ? `${reminder}\n${scheduled}`
+                : [
+                    { type: "text", text: reminder },
+                    { type: "text", text: scheduled },
+                  ],
+          },
+        ],
+      } as IncomingMessage;
+      const batch = {
+        batchId: "batch-replay",
+        items: [],
+        mergedCount: 0,
+        queueLenAfter: 0,
+      } satisfies DequeuedBatch;
+
+      emitDequeuedUserMessage(socket as never, runtime, incoming, batch);
+
+      const unwrapped = scheduled.split("\n").slice(1, -1).join("\n");
+      expect(parseOnlyStreamDelta(socket).delta).toMatchObject({
+        message_type: "user_message",
+        content:
+          shape === "string" ? unwrapped : [{ type: "text", text: unwrapped }],
+      });
+    },
+  );
 
   test("keeps ordinary pure system reminders hidden", () => {
     const { runtime, socket } = createRuntime();

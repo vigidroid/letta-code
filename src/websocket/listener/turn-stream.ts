@@ -14,6 +14,7 @@ import {
   recordListenerWorkRetriably,
 } from "./interrupted-turn-record";
 import { normalizeToolReturnWireMessage } from "./interrupts";
+import { awaitStreamHandoff } from "./outbound-delivery";
 import {
   emitCanonicalMessageDelta,
   emitLoopStatusUpdate,
@@ -31,9 +32,7 @@ export type TurnStreamDrainParams = {
   conversationId: string;
   turnLease: TurnLease;
   turnCorrelation: TurnCorrelation;
-  /** Run IDs observed so far in this turn; the first run_id of this stream is appended. */
   msgRunIds: string[];
-  /** Last run ID observed by the turn before this stream started, if any. */
   runId: string | undefined;
   durableInputIdentities?: readonly InputIdentity[];
   terminalConsumerIds?: readonly string[];
@@ -45,18 +44,9 @@ export type TurnStreamDrainParams = {
 
 export type TurnStreamDrainResult = {
   result: Awaited<ReturnType<typeof drainStreamWithResume>>;
-  /** Last run ID observed on the stream, or the incoming value when none arrived. */
   runId: string | undefined;
 };
 
-/**
- * Drains one message-turn stream for the listener: records the run ID on the
- * lease, forwards chunks to listener clients, and reports non-terminal stream
- * errors. When the socket carrying the stream dies mid-run, the resume loop
- * inside drainStreamWithResume re-attaches to the run with
- * LISTENER_STREAM_RESUME_POLICY, so a cloud-api rolling restart does not end
- * the turn.
- */
 export async function drainTurnStreamWithEmission(
   stream: Stream<LettaStreamingResponse>,
   buffers: ReturnType<typeof createBuffers>,
@@ -201,7 +191,7 @@ export async function drainTurnStreamWithEmission(
             chunk as unknown as Record<string, unknown>,
           );
         if (normalizedChunk) {
-          emitCanonicalMessageDelta(
+          const delivery = emitCanonicalMessageDelta(
             socket,
             runtime,
             {
@@ -213,6 +203,7 @@ export async function drainTurnStreamWithEmission(
               conversation_id: conversationId,
             },
           );
+          await awaitStreamHandoff(delivery, turnAbortSignal);
         }
       }
 
