@@ -26,7 +26,7 @@ export type LocalTranscriptSearchBody = {
   include_hidden?: unknown;
 };
 
-type LocalConversationSearchRecord = {
+export type LocalConversationSearchRecord = {
   id: string;
   agent_id: string;
   hidden?: boolean;
@@ -53,7 +53,7 @@ type SearchRecord = {
   isSearchEcho: boolean;
 };
 
-type LocalTranscriptSearchOptions = {
+export type LocalTranscriptSearchOptions = {
   currentConversationId?: string;
 };
 
@@ -66,7 +66,7 @@ function readJsonFile<T>(path: string): T | undefined {
   }
 }
 
-function conversationSearchRecord(
+export function conversationSearchRecord(
   value: unknown,
 ): LocalConversationSearchRecord | undefined {
   if (!isRecord(value)) return undefined;
@@ -90,7 +90,7 @@ function isLocalMessage(value: unknown): value is LocalMessage {
   );
 }
 
-function transcriptFormatFromManifest(
+export function transcriptFormatFromManifest(
   manifest: LocalTranscriptManifest | undefined,
 ): LocalTranscriptMessageFormat | undefined {
   if (
@@ -102,7 +102,7 @@ function transcriptFormatFromManifest(
   return undefined;
 }
 
-function transcriptMessageRow(
+export function transcriptMessageRow(
   row: unknown,
   sourceIndex: number,
   format: LocalTranscriptMessageFormat,
@@ -182,7 +182,7 @@ function searchableText(message: StoredMessage): string {
     .join("\n");
 }
 
-type ParsedQuery = {
+export type ParsedQuery = {
   terms: string[];
   phrases: string[];
 };
@@ -217,7 +217,7 @@ function tokenize(value: string): string[] {
   });
 }
 
-function normalizeText(value: string): string {
+export function normalizeText(value: string): string {
   return tokenize(value).join(" ");
 }
 
@@ -231,14 +231,14 @@ function termFrequency(tokens: readonly string[], term: string): number {
   return tokens.reduce((count, token) => count + Number(token === term), 0);
 }
 
-function matchesPhrase(text: string, phrase: string): boolean {
+export function matchesPhrase(text: string, phrase: string): boolean {
   const characters = Array.from(phrase);
   const left = CJK_RUN.test(characters[0] ?? "") ? "" : " ";
   const right = CJK_RUN.test(characters.at(-1) ?? "") ? "" : " ";
   return ` ${text} `.includes(`${left}${phrase}${right}`);
 }
 
-function parseQuery(query: string): ParsedQuery {
+export function parseQuery(query: string): ParsedQuery {
   const terms: string[] = [];
   const phrases: string[] = [];
   let buffer = "";
@@ -339,7 +339,9 @@ function dateInRange(
   return messageTime >= startTime && messageTime <= endTime;
 }
 
-function toSearchResult(message: StoredMessage): MessageSearchResponse[number] {
+export function toSearchResult(
+  message: StoredMessage,
+): MessageSearchResponse[number] {
   const localMessage = message as StoredMessage & {
     id?: string;
     date?: string;
@@ -357,7 +359,7 @@ function toSearchResult(message: StoredMessage): MessageSearchResponse[number] {
   } as MessageSearchResponse[number];
 }
 
-function projectedTranscriptMessages(input: {
+export function projectedTranscriptMessages(input: {
   row: TranscriptMessageRow;
   agentId: string;
   conversationId: string;
@@ -525,7 +527,7 @@ function collectConversationMessages(input: {
   return records;
 }
 
-function conversationDirectories(storageDir: string): string[] {
+export function conversationDirectories(storageDir: string): string[] {
   const conversationsDir = join(storageDir, "conversations");
   if (!existsSync(conversationsDir)) return [];
   try {

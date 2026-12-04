@@ -474,14 +474,22 @@ export async function runMessagesSubcommand(
           : {}),
       };
 
-      const result = await searchMessages(searchBody);
-
-      console.log(
-        parsed.values.compact
-          ? JSON.stringify(result.map(compactMessage))
-          : JSON.stringify(result, null, 2),
-      );
-      return 0;
+      try {
+        const result = await searchMessages(searchBody);
+        console.log(
+          parsed.values.compact
+            ? JSON.stringify(result.map(compactMessage))
+            : JSON.stringify(result, null, 2),
+        );
+        return 0;
+      } finally {
+        if (backend.capabilities?.localModelCatalog) {
+          const { closeTranscriptSearchTokenizer } = await import(
+            "@/backend/local/transcript-search-tokenizer"
+          );
+          closeTranscriptSearchTokenizer();
+        }
+      }
     }
 
     if (action === "list") {
