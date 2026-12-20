@@ -80,6 +80,7 @@ import {
   TELEGRAM_LIFECYCLE_ERROR_REPORT_TTL_MS,
   TELEGRAM_REPORT_CALLBACK_PREFIX,
 } from "./utils";
+import { startTelegramWebhook } from "./webhook";
 
 export function createTelegramAdapter(
   config: TelegramChannelAccount,
@@ -87,6 +88,7 @@ export function createTelegramAdapter(
   let bot: TelegramBot | null = null;
   let botModule: GrammYModule | null = null;
   let running = false;
+  let closeWebhook: (() => Promise<void>) | undefined;
   const bufferedMediaGroups = new Map<string, BufferedMediaGroup>();
   const lifecycleErrorReplies = new Map<string, number>();
   const lifecycleErrorReports = new Map<
@@ -595,6 +597,18 @@ export function createTelegramAdapter(
       console.log(
         `[Telegram] Bot started as @${info.username} (dm_policy: ${config.dmPolicy})`,
       );
+      if (config.webhookUrl !== undefined && config.webhookUrl !== "") {
+        closeWebhook = await startTelegramWebhook(
+          telegramBot,
+          await ensureModule(),
+          config.webhookUrl,
+          config.webhookSecret,
+        );
+        running = true;
+        logTelegramStartup(options, "webhook ready on 127.0.0.1:8788");
+        return;
+      }
+
       logTelegramStartup(
         options,
         `polling start for account ${config.accountId}`,
@@ -659,7 +673,12 @@ export function createTelegramAdapter(
       typing.clearAll();
 
       if (!running || !bot) return;
-      await bot.stop();
+      if (closeWebhook) {
+        await closeWebhook();
+        closeWebhook = undefined;
+      } else {
+        await bot.stop();
+      }
       running = false;
       console.log("[Telegram] Bot stopped");
     },

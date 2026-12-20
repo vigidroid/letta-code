@@ -440,6 +440,8 @@ export type ChannelConfig =
 export interface TelegramChannelAccount extends ChannelAccountBase {
   channel: "telegram";
   token: string;
+  webhookUrl?: string;
+  webhookSecret?: string;
   binding: ChannelAccountBinding;
   groupMode?: TelegramGroupMode;
   transcribeVoice?: boolean;
