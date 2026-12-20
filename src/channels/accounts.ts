@@ -50,6 +50,8 @@ const SNAKE_TO_CAMEL: Record<string, string> = {
   acknowledge_message_reaction: "acknowledgeMessageReaction",
   group_mode: "groupMode",
   inbound_debounce_ms: "inboundDebounceMs",
+  webhook_url: "webhookUrl",
+  webhook_secret: "webhookSecret",
   listen_mode: "listenMode",
   mention_only_channels: "mentionOnlyChannels",
   message_prefix: "messagePrefix",
@@ -102,7 +104,10 @@ function getSecretFieldPaths(account: ChannelAccount): string[] {
   if (isSlackChannelAccount(account)) {
     return ["botToken", "appToken"];
   }
-  if (isTelegramChannelAccount(account) || isDiscordChannelAccount(account)) {
+  if (isTelegramChannelAccount(account)) {
+    return ["token", "webhookSecret"];
+  }
+  if (isDiscordChannelAccount(account)) {
     return ["token"];
   }
   if (
@@ -395,6 +400,8 @@ function normalizeLoadedAccount<T extends ChannelAccount>(account: T): T {
     next.downloadMedia = next.downloadMedia !== false;
   }
   if (isTelegramChannelAccount(next)) {
+    Reflect.deleteProperty(next, "webhook_secret");
+    Reflect.deleteProperty(next, "webhook_url");
     next.richPrivateChatDefault = next.richPrivateChatDefault !== false;
   }
   return next;
