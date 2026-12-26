@@ -145,6 +145,16 @@ function buildAttachmentXml(
   }
 
   const children: string[] = [];
+  if (attachment.localVoice) {
+    attrs.push('source="voice"');
+    if (attachment.voiceModel)
+      attrs.push(`model="${escapeXmlAttribute(attachment.voiceModel)}"`);
+    if (attachment.voiceSegments?.length) {
+      children.push(
+        `<voice_segments>${escapeXmlText(JSON.stringify(attachment.voiceSegments))}</voice_segments>`,
+      );
+    }
+  }
   if (attachment.transcription) {
     children.push(
       `<attempted_transcription>${escapeXmlText(attachment.transcription)}</attempted_transcription>`,

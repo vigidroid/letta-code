@@ -84,6 +84,15 @@ export interface ChannelMessageAttachment {
     | "download_failed";
   autoDownloadLimitBytes?: number;
   imageDataBase64?: string;
+  localVoice?: boolean;
+  voiceModel?: string;
+  voiceSegments?: {
+    start: number;
+    end: number;
+    language?: string;
+    emotion?: string;
+    event?: string;
+  }[];
   transcription?: string;
   transcriptionError?: string;
 }

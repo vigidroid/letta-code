@@ -532,7 +532,9 @@ async function downloadTelegramAttachment(params: {
       : {}),
   };
 
-  if (candidate.isVoice && params.transcribeVoice) {
+  if (candidate.isVoice && process.env.LETTA_TELEGRAM_LOCAL_ASR_PORT) {
+    attachment.localVoice = true;
+  } else if (candidate.isVoice && params.transcribeVoice) {
     const { isTranscriptionConfigured, transcribeAudioFile } = await import(
       "@/channels/transcription/index"
     );
