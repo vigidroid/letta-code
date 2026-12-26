@@ -23,6 +23,7 @@ import {
 } from "./registry-presentation";
 import type { ChannelRouteProvisioner } from "./registry-routes";
 import { loadRouteForInboundMessage } from "./routing";
+import { createTelegramVoiceDelivery } from "./telegram/local-voice";
 import type {
   ChannelAdapter,
   ChannelTurnLifecycleEvent,
@@ -48,6 +49,8 @@ export function createChannelInboundRouter(deps: {
   deliver: (delivery: ChannelInboundDelivery) => void;
   emitEvent: (event: ChannelRegistryEvent) => void;
 }) {
+  const telegramDelivery = createTelegramVoiceDelivery();
+
   async function handleInboundMessage(
     msg: InboundChannelMessage,
   ): Promise<void> {
@@ -188,11 +191,13 @@ export function createChannelInboundRouter(deps: {
         return;
       }
 
-      deps.deliver({
-        route: telegramResult.route,
-        content: formatChannelNotification(msg),
-        turnSources: [buildChannelTurnSource(telegramResult.route, msg)],
-      });
+      telegramDelivery(msg, () =>
+        deps.deliver({
+          route: telegramResult.route,
+          content: formatChannelNotification(msg),
+          turnSources: [buildChannelTurnSource(telegramResult.route, msg)],
+        }),
+      );
       return;
     }
 
@@ -366,6 +371,16 @@ export function createChannelInboundRouter(deps: {
     const preparedMessage = adapter.prepareInboundMessage
       ? await adapter.prepareInboundMessage(msg, { isFirstRouteTurn: false })
       : msg;
+    if (preparedMessage.channel === "telegram") {
+      telegramDelivery(preparedMessage, () =>
+        deps.deliver({
+          route,
+          content: formatChannelNotification(preparedMessage),
+          turnSources: [buildChannelTurnSource(route, preparedMessage)],
+        }),
+      );
+      return;
+    }
     const content = formatChannelNotification(preparedMessage);
 
     deps.deliver({
